@@ -138,6 +138,19 @@
       "hasSettings": true,
       "formats": ["mp4"],
       "contentLanguage": ["en", "ja"]
+    },
+{
+      "id": "banglaplex",
+      "name": "Bangla Plex",
+      "description": "Movies,Series,Tv-shows",
+      "version": "1.0.0",
+      "author": "You",
+      "supportedTypes": ["movie", "tv"],
+      "filename": "providers/banglaplex.js",
+      "enabled": true,
+      "hasSettings": true,
+      "formats": ["mp4"],
+      "contentLanguage": ["en", "ja"]
     }
 
   ]
