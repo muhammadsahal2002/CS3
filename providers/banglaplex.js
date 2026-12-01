@@ -182,13 +182,30 @@ function fixUrl(u) {
   if (/^https?:\/\//i.test(u)) return u;
   return absUrl(MAIN_URL + "/", u);
 }
+function cookiesOf(res) {
+  var raw = [];
+  try { if (res.headers && typeof res.headers.getSetCookie === "function") raw = res.headers.getSetCookie(); } catch (e) {}
+  if (!raw || !raw.length) {
+    var s = "";
+    try { s = res.headers.get("set-cookie") || ""; } catch (e) {}
+    raw = s ? s.split(/,(?=\s*[A-Za-z0-9_\-]+=)/) : [];
+  }
+  return raw.map(function(c) { return String(c).split(";")[0].trim(); }).filter(function(c) { return c.indexOf("=") > 0; }).join("; ");
+}
 async function getText(url, headers, opts) {
-  var res = await fetch(url, Object.assign({ headers: Object.assign({ "User-Agent": UA }, headers || {}) }, opts || {}));
-  return { status: res.status, body: await res.text(), url: res.url || url };
+  var res = await fetch(url, Object.assign({ headers: Object.assign({
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9"
+  }, headers || {}) }, opts || {}));
+  var body = await res.text();
+  if (res.status >= 400) log("HTTP " + res.status + " for " + url);
+  else if (/just a moment|cf-browser-verification|attention required/i.test(body.slice(0, 3000))) log("BLOCKED by Cloudflare check: " + url);
+  return { status: res.status, body: body, url: res.url || url, cookies: cookiesOf(res) };
 }
 async function getDoc(url, headers) {
   var r = await getText(url, headers);
-  return { doc: parseHtml(r.body), html: r.body, url: r.url };
+  return { doc: parseHtml(r.body), html: r.body, url: r.url, cookies: r.cookies, status: r.status };
 }
 function formBody(obj) {
   return Object.keys(obj).map(function(k) { return encodeURIComponent(k) + "=" + encodeURIComponent(obj[k]); }).join("&");
@@ -238,13 +255,16 @@ async function pasteExtractor(url, referer, out, depth) {
   var pageUrl = /^https?:/i.test(url) ? url : "https://" + url;
   var first;
   try { first = await getDoc(pageUrl, {}); } catch (e) { log("paste fetch failed: " + e.message); return; }
+  log("paste page " + pageUrl + " HTTP " + first.status + ", " + first.html.length + " bytes");
   var form = {};
   selectAll(first.doc, "form input[name]").forEach(function(i) { form[attr(i, "name")] = attr(i, "value"); });
   var doc = first.doc;
   if (Object.keys(form).length) {
     try {
-      var r = await getText(pageUrl, { "Referer": pageUrl, "Content-Type": "application/x-www-form-urlencoded" },
-                            { method: "POST", body: formBody(form) });
+      var ph = { "Referer": pageUrl, "Content-Type": "application/x-www-form-urlencoded" };
+      if (first.cookies) ph["Cookie"] = first.cookies;
+      var r = await getText(pageUrl, ph, { method: "POST", body: formBody(form) });
+      log("paste unlock POST HTTP " + r.status + " (form fields: " + Object.keys(form).join(",") + ")");
       doc = parseHtml(r.body);
     } catch (e) { log("paste unlock failed: " + e.message); }
   }
@@ -393,6 +413,7 @@ function titleScore(cand, wants) {
 async function searchSite(query) {
   var url = MAIN_URL + "/search?q=" + encodeURIComponent(query);
   var r = await getDoc(url, { "Referer": MAIN_URL + "/" });
+  log("search page HTTP " + r.status + ", " + r.html.length + " bytes");
   var map = {}, order = [];
   selectAll(r.doc, ".latest-movie-img-container, .movie-img, div.movie, article, div.latest-movie, div[class*='col']").forEach(function(el) {
     var anchors = selectAll(el, "a[href*='/watch/']");
@@ -406,6 +427,10 @@ async function searchSite(query) {
     map[urls[0]] = { title: title, url: urls[0] };
     order.push(urls[0]);
   });
+  if (!order.length) {
+    var anyWatch = selectAll(r.doc, "a[href*='/watch/']").length;
+    log("search: 0 results (links to /watch/ on page: " + anyWatch + "). Page starts: " + text(r.doc).slice(0, 160));
+  }
   return order.map(function(u) { return map[u]; });
 }
 
@@ -477,6 +502,7 @@ async function pickPage(info, isMovie, season, episode) {
     var results = [];
     try { results = await searchSite(queries[qi]); } catch (e) { log("search failed: " + e.message); }
     log("search \"" + queries[qi] + "\" -> " + results.length + " results");
+    results.slice(0, 6).forEach(function(r) { log("  result \"" + r.title + "\" title-score=" + titleScore(r.title, info.titles)); });
     var pre = results.map(function(r) { return { r: r, ts: titleScore(r.title, info.titles) }; })
                      .filter(function(x) { return x.ts >= 45; })
                      .sort(function(a, b) { return b.ts - a.ts; }).slice(0, 4);
@@ -484,6 +510,7 @@ async function pickPage(info, isMovie, season, episode) {
       try {
         var pg = await getDoc(x.r.url, { "Referer": MAIN_URL + "/" });
         var p = parsePage(pg.doc, pg.html, x.r.url);
+        log("  page \"" + x.r.title + "\": year=" + (p.year || "-") + ", paste links=" + p.links.length + ", episodes=" + p.episodes.length);
         if (p.isSeries === isMovie) { log("  skip \"" + x.r.title + "\" (wrong type: " + (p.isSeries ? "series" : "movie") + ")"); return null; }
         var ts = Math.max(x.ts, titleScore(p.title, info.titles));
         var yr = parseInt(info.year, 10), score = ts;
