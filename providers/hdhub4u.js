@@ -1066,7 +1066,14 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   }
 
   if (!picked) throw new Error("No match on HDHub4U for \"" + info.title + "\"");
-  var pageUrl = picked.permalink.replace(/^https?:\/\/[^\/]+/i, MAIN_URL);
+  // Ensure the permalink is a full URL before replacing the domain
+var fullPermalink = absUrl(MAIN_URL, picked.permalink);
+var pageUrl = picked.permalink;
+if (pageUrl.indexOf("http") !== 0) {
+  pageUrl = MAIN_URL + (pageUrl.charAt(0) === "/" ? "" : "/") + pageUrl;
+} else {
+  pageUrl = pageUrl.replace(/^https?:\/\/[^\/]+/i, MAIN_URL);
+}
   log("Selected: " + cleanTitle(picked.title) + " -> " + pageUrl);
 
   var doc = await getDoc(pageUrl, SITE_HEADERS);
