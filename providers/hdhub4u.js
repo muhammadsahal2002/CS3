@@ -2,9 +2,15 @@
 "use strict";
 
 // ====== EDIT IF NEEDED ======
-var MAIN_URL = "https://new17.hdhub4u.cl";
-var DOMAINS_URL = "";
+var MAIN_URL = "https://new17.hdhub4u.cl";   // Fallback domain. Updated automatically by fetchLiveDomain().
+var DOMAINS_URL = "";                        // Not needed since we use fetchLiveDomain()
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
+
+// Probe settings. Set PROBE_LINKS to false for the fastest results (no link checking).
+var PROBE_LINKS = true;
+var PROBE_WANTED = 4;      // stop after this many working links
+var PROBE_WORKERS = 4;     // links probed at the same time
+var PROBE_TIMEOUT = 1500;  // ms per link
 // =============================
 
 var TMDB_BASE = "https://api.themoviedb.org/3";
@@ -24,7 +30,7 @@ var HUBCLOUD_BASE = null;
 function log(m) { console.log("[HDHub4U] " + m); }
 
 // =========================================================================
-// Mini HTML parser + selector engine
+// Mini HTML parser + selector engine (QuickJS has no DOM / jsoup)
 // =========================================================================
 var VOID = { area:1, base:1, br:1, col:1, embed:1, hr:1, img:1, input:1, link:1, meta:1, param:1, source:1, track:1, wbr:1 };
 
@@ -217,6 +223,7 @@ async function mapLimit(items, limit, fn) {
   await Promise.all(workers);
 }
 
+// Reads one query parameter exactly (so "u=" inside "menu=" is not matched)
 function queryParam(url, key) {
   var q = url.indexOf("?") >= 0 ? url.slice(url.indexOf("?") + 1).split("#")[0] : "";
   var parts = q.split("&");
@@ -242,16 +249,29 @@ async function fetchLiveDomain() {
         var decoded = base64Decode(data.c);
         if (decoded && decoded.indexOf("http") === 0) {
           var baseDomain = decoded.split("?")[0].replace(/\/+$/, "");
-          log("✅ API found live domain: " + baseDomain);
+          log("API found live domain: " + baseDomain);
           return baseDomain;
         }
       }
     }
   } catch (e) {
-    log("❌ API failed: " + e.message);
+    log("API failed: " + e.message);
   }
-  log("⚠️ Using fallback domain: " + MAIN_URL);
+  log("Using fallback domain: " + MAIN_URL);
   return MAIN_URL;
+}
+
+async function loadDomains() {
+  if (!DOMAINS_URL) return;
+  try {
+    var r = await fetch(DOMAINS_URL);
+    if (!r.ok) return;
+    var d = await r.json();
+    var site = d.HDHUB4u || d.hdhub4u || d.HDHub4u;
+    if (site) MAIN_URL = String(site).trim().replace(/\/+$/, "");
+    var hc = d.hubcloud || d.Hubcloud || d.HubCloud;
+    if (hc) HUBCLOUD_BASE = String(hc).trim().replace(/\/+$/, "");
+  } catch (e) { log("domains failed: " + e.message); }
 }
 
 // =========================================================================
@@ -264,7 +284,8 @@ function qualityOf(s) {
   return "Auto";
 }
 
-// Stable key for a file: host + file name, ignoring the token in the query/path
+// Stable key for a file: host + file name, ignoring the token in the query/path.
+// Lets the five HUBCDN copies of the same movie collapse into one entry.
 function fileKey(url) {
   try {
     var clean = String(url).split("?")[0].split("#")[0];
@@ -299,10 +320,10 @@ function pushLink(out, name, title, url, referer, quality, subtitles) {
   });
 }
 
-// Stricter probe: rejects HTML pages and only accepts video content-types
+// Rejects HTML pages and only accepts video content-types
 async function probeLink(l, timeoutMs) {
   var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-  var timer = ctrl ? setTimeout(function() { ctrl.abort(); }, timeoutMs || 2500) : null;
+  var timer = ctrl ? setTimeout(function() { ctrl.abort(); }, timeoutMs || PROBE_TIMEOUT) : null;
   try {
     var res = await fetch(l.url, {
       method: "GET",
@@ -332,22 +353,19 @@ async function probeAll(links, wanted) {
   async function worker() {
     while (idx < links.length && good.length < wanted) {
       var l = links[idx++];
-      if (await probeLink(l, 2500)) good.push(l);
+      if (await probeLink(l, PROBE_TIMEOUT)) good.push(l);
     }
   }
   var ws = [];
-  for (var i = 0; i < 8; i++) ws.push(worker());
+  for (var i = 0; i < PROBE_WORKERS; i++) ws.push(worker());
   await Promise.all(ws);
   return good;
 }
 
 function sortLinks(list) {
   var qualityRank = function(q) { return parseInt(q, 10) || 0; };
-  var cdnRank = function() { return 0; };
   list.sort(function(a, b) {
-    var dq = qualityRank(b.quality) - qualityRank(a.quality);
-    if (dq !== 0) return dq;
-    return cdnRank(b.url) - cdnRank(a.url);
+    return qualityRank(b.quality) - qualityRank(a.quality);
   });
   return list;
 }
@@ -557,7 +575,10 @@ async function getRedirectLinks(url) {
       direct = (body ? text(body) : String(d.body)).trim();
     } catch (e2) { }
     return direct;
-  } catch (e) { log("Error processing links " + e.message); return ""; }
+  } catch (e) {
+    log("Error processing links " + e.message);
+    return "";
+  }
 }
 
 function cleanTitle(title) {
@@ -661,7 +682,8 @@ function aesDecryptBlock(block, ks) {
   }
   addKey(nr);
   for (var round = nr - 1; round >= 1; round--) { invShiftSub(); addKey(round); invMix(); }
-  invShiftSub(); addKey(0);
+  invShiftSub();
+  addKey(0);
   return s;
 }
 
@@ -979,10 +1001,6 @@ async function searchSiteFull(query, page) {
   return { search: search, results: results };
 }
 
-async function searchSite(query, page) {
-  return (await searchSiteFull(query, page)).results;
-}
-
 function pickResult(results, title, year, isMovie, season) {
   var nt = norm(title);
   var best = null, bestScore = -1;
@@ -1005,7 +1023,6 @@ function pickResult(results, title, year, isMovie, season) {
 }
 
 var HOST_RE = /(hdstream4u|hubstream|vidstack|pixeldrain|hubcloud|hubdrive|hubcdn|hblinks|greenmotors)/i;
-var QUALITY_RE = /(480|720|1080|2160|4K|watch|player|download)/i;
 
 function badLink(h) {
   return /telegram|t\.me|catimages/i.test(h);
@@ -1079,6 +1096,9 @@ async function getTmdbInfo(tmdbId, mediaType) {
 }
 
 async function getStreams(tmdbId, mediaType, season, episode) {
+  await loadDomains();
+
+  // Auto-detect the live domain via their official API
   MAIN_URL = await fetchLiveDomain();
 
   var info = await getTmdbInfo(tmdbId, mediaType);
@@ -1124,10 +1144,12 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   });
   if (!out.length) throw new Error("No playable links extracted");
 
-  // Sort first, then probe the best ones, stopping at 8 working links
   sortLinks(out);
-  out = await probeAll(out, 8);
-  if (!out.length) throw new Error("All links failed the probe (403/expired)");
+
+  if (PROBE_LINKS) {
+    out = await probeAll(out, PROBE_WANTED);
+    if (!out.length) throw new Error("All links failed the probe (403/expired)");
+  }
 
   var meta = await metaPromise;
   if (meta && meta.title) {
