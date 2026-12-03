@@ -2,13 +2,12 @@
 "use strict";
 
 // ====== EDIT IF NEEDED ======
-var MAIN_URL = "https://new17.hdhub4u.cl";   
-var DOMAINS_URL = "";                        
+var MAIN_URL = "https://new17.hdhub4u.cl";
+var DOMAINS_URL = "";
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
 // =============================
 
 var TMDB_BASE = "https://api.themoviedb.org/3";
-var SEARCH_API = "https://search.pingora.fyi/collections/post/documents/search?q="; 
 var UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36";
 var SITE_HEADERS = {
   "User-Agent": UA,
@@ -265,9 +264,28 @@ function qualityOf(s) {
   return "Auto";
 }
 
+// Stable key for a file: host + file name, ignoring the token in the query/path
+function fileKey(url) {
+  try {
+    var clean = String(url).split("?")[0].split("#")[0];
+    var last = decodeURIComponent(clean.split("/").filter(Boolean).pop() || "");
+    return (hostOf(clean) + "/" + last).toLowerCase();
+  } catch (e) {
+    return String(url);
+  }
+}
+
+function isDup(list, url) {
+  var k = fileKey(url);
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].url === url || fileKey(list[i].url) === k) return true;
+  }
+  return false;
+}
+
 function pushLink(out, name, title, url, referer, quality, subtitles) {
   if (!url || !/^https?:\/\//i.test(url)) return;
-  for (var i = 0; i < out.length; i++) if (out[i].url === url) return;
+  if (isDup(out, url)) return;
   out.push({
     name: title || name,
     title: title,
@@ -281,10 +299,10 @@ function pushLink(out, name, title, url, referer, quality, subtitles) {
   });
 }
 
-// [NEW] Stricter probe: rejects HTML pages and only accepts video content-types
+// Stricter probe: rejects HTML pages and only accepts video content-types
 async function probeLink(l, timeoutMs) {
   var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-  var timer = ctrl ? setTimeout(function() { ctrl.abort(); }, timeoutMs || 3000) : null;
+  var timer = ctrl ? setTimeout(function() { ctrl.abort(); }, timeoutMs || 2500) : null;
   try {
     var res = await fetch(l.url, {
       method: "GET",
@@ -307,14 +325,14 @@ async function probeLink(l, timeoutMs) {
   }
 }
 
-// [NEW] Faster probe: 8 workers, stops at `wanted` good links
+// Probes links in parallel and stops once `wanted` good links are found
 async function probeAll(links, wanted) {
   var good = [];
   var idx = 0;
   async function worker() {
     while (idx < links.length && good.length < wanted) {
       var l = links[idx++];
-      if (await probeLink(l, 3000)) good.push(l);
+      if (await probeLink(l, 2500)) good.push(l);
     }
   }
   var ws = [];
@@ -422,12 +440,12 @@ async function hubcloud(url, referer, out, depth) {
     if (h0) realUrl = /^http/i.test(h0) ? h0 : base + "/" + h0.replace(/^\/+/, "");
   }
   var doc = await getDoc(realUrl, { "User-Agent": UA, "Referer": url });
-  
+
   var sizeEl = selectFirst(doc, "i#size");
   var size = sizeEl ? text(sizeEl) : "";
   var headEl = selectFirst(doc, "div.card-header");
   var header = headEl ? text(headEl) : "";
-  
+
   var quality = qualityOf(header) || "1080p";
   var sizeStr = size ? " [" + size + "]" : "";
   var format = /BluRay|Blu-Ray/i.test(header) ? "BluRay" : "WEB-DL";
@@ -436,13 +454,13 @@ async function hubcloud(url, referer, out, depth) {
   else if (/2\.0/i.test(header)) audio = "DD2.0";
 
   var buttons = selectAll(doc, "a.btn");
-  
+
   await Promise.all(buttons.map(async function(b) {
     var link = attr(b, "href").trim();
     var t = text(b);
     if (!link) return;
     link = absUrl(realUrl, link);
-    
+
     try {
       if (/BuzzServer/i.test(t)) {
         var res = await fetch(link + "/download", { redirect: "manual", headers: { "User-Agent": UA, "Referer": link } });
@@ -452,21 +470,21 @@ async function hubcloud(url, referer, out, depth) {
           var title = "HubCloud [BuzzServer] " + format + " " + audio + sizeStr + " " + quality;
           pushLink(out, "HubCloud", title, finalUrl, link, quality);
         }
-      } 
+      }
       else if (/pixeldra|PixelServer/i.test(t) || /pixeldrain/i.test(link)) {
         var id = (/\/(?:u|file)\/([A-Za-z0-9]+)/.exec(link) || [])[1];
         var dl = id ? hostOf(link) + "/api/file/" + id + "?download" : link;
         var title = "HubCloud [PixelDrain] " + format + " " + audio + sizeStr + " " + quality;
         pushLink(out, "HubCloud", title, dl, link, quality);
-      } 
+      }
       else if (/FSL|Download File|FSLv2/i.test(t)) {
         var serverName = /FSLv2/i.test(t) ? "FSLv2" : "FSL";
         var title = "HubCloud [" + serverName + " Server] " + format + " " + audio + sizeStr + " " + quality;
         pushLink(out, "HubCloud", title, link, realUrl, quality);
-      } 
+      }
       else if (/10\s*Gbps|S3 Server/i.test(t)) {
         await resolveLink(link, realUrl, out, depth + 1);
-      } 
+      }
       else if (depth < 2) {
         await resolveLink(link, realUrl, out, depth + 1);
       }
@@ -477,7 +495,7 @@ async function hubcloud(url, referer, out, depth) {
 // =========================================================================
 // Utility Extractors
 // =========================================================================
-var QUALITY_HINTS = {}; 
+var QUALITY_HINTS = {};
 var B64CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 function base64Bytes(s) {
@@ -557,7 +575,7 @@ function cleanTitle(title) {
 
 function pixelDrainDownloadUrl(url) {
   var mainUrl = "https://pixeldrain.com";
-  if (/download/.test(url)) return url; 
+  if (/download/.test(url)) return url;
   var clean = String(url).split("#")[0].split("?")[0];
   var m = /\/([^\/]+)$/.exec(clean);
   var id = m ? m[1] : "";
@@ -649,7 +667,7 @@ function aesDecryptBlock(block, ks) {
 
 function strBytes(s) {
   var out = [];
-  for (var i = 0; i < s.length; i++) out.push(s.charCodeAt(i) & 0xff); 
+  for (var i = 0; i < s.length; i++) out.push(s.charCodeAt(i) & 0xff);
   return out;
 }
 
@@ -688,7 +706,7 @@ var VIDSTACK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:134.0) Gecko/201
 
 function vidstackBaseUrl(url, fallback) {
   var m = /^(https?):\/\/([^\/?#:]+)/i.exec(url || "");
-  return m ? m[1].toLowerCase() + "://" + m[2] : fallback; 
+  return m ? m[1].toLowerCase() + "://" + m[2] : fallback;
 }
 
 function vidstackHash(url) {
@@ -856,9 +874,7 @@ async function loadSourceNameExtractor(source, url, referer, quality, out, depth
         l.name = l.name + " " + quality;
       }
     }
-    for (var i = 0; i < out.length; i++) {
-      if (out[i].url === l.url) return;
-    }
+    if (isDup(out, l.url)) return;
     out.push(l);
   });
 }
@@ -874,7 +890,7 @@ function hbplay(url, referer, out) {
   }
   var tRaw = queryParam(url, "t");
   var filename = tRaw ? base64Decode(tRaw) : "";
-  
+
   var quality = qualityOf(filename || decoded);
   pushLink(out, "Hbplay", "Hbplay [FSL Server] " + (quality !== "Auto" ? quality : "1080p"), decoded, url, quality);
 }
@@ -897,7 +913,7 @@ async function resolveLink(url, referer, out, depth) {
     log("redirect page gave no link: " + url);
   }
 
-  // [NEW] Skip Streamtape embed pages before probe
+  // Streamtape embed pages are HTML, not video, so skip them before probing
   if (/streamtape\.[a-z]+\/[ev]\//i.test(u)) { log("streamtape page skipped (needs extractor): " + url); return; }
 
   if (/hubcloud\./.test(u)) return hubcloud(url, referer, out, depth);
@@ -906,12 +922,12 @@ async function resolveLink(url, referer, out, depth) {
   if (/hubcdn\./.test(u)) return hubcdn(url, referer, out, depth);
   if (/hbplay\.pages\.dev/.test(u)) return hbplay(url, referer, out);
   if (/pixeldrain\./.test(u)) return pixelDrain(url, referer, out);
-  
+
   if (/hdstream4u|hubstream|vidstack/.test(u)) {
     var nm = /hdstream4u/.test(u) ? "Hdstream4u" : (/hubstream/.test(u) ? "Hubstream" : "Vidstack");
     return vidstack(url, referer, out, { name: nm });
   }
-  
+
   log("UNHANDLED host (CloudStream would extract this): " + url);
 }
 
@@ -957,7 +973,7 @@ async function searchSiteFull(query, page) {
       title: h.title,
       permalink: h.permalink,
       category: h.category,
-      tmScore: Number(h.textMatchInfo.score) || 0      
+      tmScore: Number(h.textMatchInfo.score) || 0
     };
   }).filter(function(r) { return r.permalink; });
   return { search: search, results: results };
@@ -1064,7 +1080,7 @@ async function getTmdbInfo(tmdbId, mediaType) {
 
 async function getStreams(tmdbId, mediaType, season, episode) {
   MAIN_URL = await fetchLiveDomain();
-  
+
   var info = await getTmdbInfo(tmdbId, mediaType);
   var isMovie = mediaType === "movie";
   log("TMDB: \"" + info.title + "\" (" + info.year + ") " + (isMovie ? "Movie" : "S" + season + "E" + episode));
@@ -1089,9 +1105,9 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   }
 
   if (!picked) throw new Error("No match on HDHub4U for \"" + info.title + "\"");
-  
+
   var pageUrl = absUrl(MAIN_URL, picked.permalink).replace(/^https?:\/\/[^\/]+/i, MAIN_URL);
-  
+
   log("Selected: " + cleanTitle(picked.title) + " -> " + pageUrl);
 
   var doc = await getDoc(pageUrl, SITE_HEADERS);
@@ -1101,6 +1117,8 @@ async function getStreams(tmdbId, mediaType, season, episode) {
 
   var out = [];
   await mapLimit(links, 5, function(l) {
+    // Enough unique files already found, so skip the remaining pages
+    if (out.length >= 10) return Promise.resolve();
     return loadSourceNameExtractor("", l, pageUrl, QUALITY_HINTS[l] || null, out, 0)
       .catch(function(e) { log("link failed: " + l + " -> " + e.message); });
   });
