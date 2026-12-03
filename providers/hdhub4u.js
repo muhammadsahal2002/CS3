@@ -1,14 +1,9 @@
 // hdhub4u.js - HDHub4U for Nuvio (ported from the CloudStream smali)
-// Ported: search, page link collection (movie + series), Hubdrive, Hblinks, HUBCDN, HubCloud.
-// Added from the extra smali files: getRedirectLinks / cleanTitle / pen (UtilsKt), PixelDrain + PixelDrainDev,
-// VidStack (with a pure-JS AES), the search + Cinemeta data models (Search, RequestParams, TextMatchInfo,
-// ResponseDataLocal, VideoLocal). Parts marked [NEW] below.
-// NOT in the uploaded files (so reconstructed or skipped): see notes marked [RECONSTRUCTED] / [SKIPPED].
 "use strict";
 
 // ====== EDIT IF NEEDED ======
-var MAIN_URL = "https://new17.hdhub4u.cl";   // Fallback domain. The script auto-updates this via API!
-var DOMAINS_URL = "";                        // Not needed since we use fetchLiveDomain()
+var MAIN_URL = "https://new17.hdhub4u.cl";   
+var DOMAINS_URL = "";                        
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
 // =============================
 
@@ -30,7 +25,7 @@ var HUBCLOUD_BASE = null;
 function log(m) { console.log("[HDHub4U] " + m); }
 
 // =========================================================================
-// Mini HTML parser + selector engine (QuickJS has no DOM / jsoup)
+// Mini HTML parser + selector engine
 // =========================================================================
 var VOID = { area:1, base:1, br:1, col:1, embed:1, hr:1, img:1, input:1, link:1, meta:1, param:1, source:1, track:1, wbr:1 };
 
@@ -209,7 +204,22 @@ function substringAfter(s, d) { var i = s.indexOf(d); return i < 0 ? s : s.slice
 function substringAfterLast(s, d) { var i = s.lastIndexOf(d); return i < 0 ? s : s.slice(i + d.length); }
 function substringBefore(s, d) { var i = s.indexOf(d); return i < 0 ? s : s.slice(0, i); }
 
-// [NEW] Helper to properly parse query parameters without partial matches (e.g. "u=" inside "menu=")
+// [NEW] Concurrency limiter to avoid hitting 403s from rate-limiting
+async function mapLimit(items, limit, fn) {
+  var i = 0;
+  async function worker() {
+    while (i < items.length) {
+      var idx = i++;
+      await fn(items[idx]);
+    }
+  }
+  var n = Math.min(limit, items.length);
+  var workers = [];
+  for (var w = 0; w < n; w++) workers.push(worker());
+  await Promise.all(workers);
+}
+
+// [NEW] Query parameter parser for hbplay
 function queryParam(url, key) {
   var q = url.indexOf("?") >= 0 ? url.slice(url.indexOf("?") + 1).split("#")[0] : "";
   var parts = q.split("&");
@@ -223,10 +233,7 @@ function queryParam(url, key) {
 }
 
 async function fetchLiveDomain() {
-  // The exact API endpoint from the site's script
   var apiEndpoint = "https://h4.suncdn.org/host/";
-  
-  // The API requires a "version" parameter based on the date/hour
   var now = new Date();
   var v = now.getFullYear() + "" + (now.getMonth() + 1) + "" + now.getDate() + now.getHours();
 
@@ -235,10 +242,8 @@ async function fetchLiveDomain() {
     if (res.ok) {
       var data = await res.json();
       if (data && data.c) {
-        // data.c is base64 encoded (e.g., "aHR0cHM6Ly9uZXcxNy5oZGh1YjR1LmNsLz91dG09bW4x")
         var decoded = base64Decode(data.c);
         if (decoded && decoded.indexOf("http") === 0) {
-          // Strip the "/?utm=mn1" part so we just get the base domain
           var baseDomain = decoded.split("?")[0].replace(/\/+$/, "");
           log("✅ API found live domain: " + baseDomain);
           return baseDomain;
@@ -248,22 +253,8 @@ async function fetchLiveDomain() {
   } catch (e) {
     log("❌ API failed: " + e.message);
   }
-  
   log("⚠️ Using fallback domain: " + MAIN_URL);
   return MAIN_URL;
-}
-
-async function loadDomains() {
-  if (!DOMAINS_URL) return;
-  try {
-    var r = await fetch(DOMAINS_URL);
-    if (!r.ok) return;
-    var d = await r.json();
-    var site = d.HDHUB4u || d.hdhub4u || d.HDHub4u;
-    if (site) MAIN_URL = String(site).trim().replace(/\/+$/, "");
-    var hc = d.hubcloud || d.Hubcloud || d.HubCloud;
-    if (hc) HUBCLOUD_BASE = String(hc).trim().replace(/\/+$/, "");
-  } catch (e) { log("domains failed: " + e.message); }
 }
 
 // =========================================================================
@@ -276,38 +267,39 @@ function qualityOf(s) {
   return "Auto";
 }
 
+// [NEW] Allowed googleusercontent so the probe can actually test them instead of blind drop
 function pushLink(out, name, title, url, referer, quality, subtitles) {
   if (!url || !/^https?:\/\//i.test(url)) return;
-  
-  // Explicitly skip googleusercontent to prevent broken ExoPlayer/MPV streams
-  if (/googleusercontent\.com/i.test(url)) return;
-
   for (var i = 0; i < out.length; i++) if (out[i].url === url) return;
   out.push({
-  name: title || name, // Use the descriptive title for the main UI
-  title: title,        // Keep it here just in case
-  url: url,
-  quality: quality || "Auto",
-    headers: { "User-Agent": UA, "Referer": referer || (hostOf(url) + "/") },
+    name: title || name,
+    title: title,
+    url: url,
+    quality: quality || "Auto",
+    headers: {
+      "User-Agent": UA,
+      "Referer": referer || (hostOf(url) + "/")
+    },
     subtitles: subtitles || []
   });
 }
 
-// ExtractorsKt.resolveFinalUrl: follow Location redirects with HEAD
-async function resolveFinalUrl(url) {
-  var cur = url;
-  for (var i = 0; i < 5; i++) {
-    var res;
-    try { res = await fetch(cur, { method: "HEAD", redirect: "manual", headers: { "User-Agent": UA } }); }
-    catch (e) { return cur; }
-    if (res.status === 200) return cur;
-    if (res.status >= 300 && res.status < 400) {
-      var loc = res.headers.get("location");
-      if (!loc) return cur;
-      cur = absUrl(cur, loc);
-    } else return cur;
+// [NEW] Probe the link before giving it to Nuvio. Drops dead/403 links.
+async function probeLink(l) {
+  try {
+    var res = await fetch(l.url, {
+      method: "GET",
+      redirect: "follow",
+      headers: Object.assign({ "Range": "bytes=0-0" }, l.headers)
+    });
+    var ok = res.status === 200 || res.status === 206;
+    try { if (res.body && res.body.cancel) res.body.cancel(); } catch (e) {}
+    if (!ok) log("probe " + res.status + " dropped: " + l.name);
+    return ok;
+  } catch (e) {
+    log("probe error dropped: " + l.name + " (" + e.message + ")");
+    return false;
   }
-  return cur;
 }
 
 // ---- Hubdrive ----
@@ -318,13 +310,13 @@ async function hubdrive(url, referer, out, depth) {
   if (!href.trim()) return;
   href = absUrl(url, href);
   if (/hubcloud/i.test(href)) {
-  var tmp = [];
-  await hubcloud(href, url, tmp, depth);
-  tmp.forEach(function(l) {
-    l.name = "HubDrive " + l.name;
-    pushLink(out, l.name, l.name, l.url, referer, l.quality, l.subtitles);
-  });
-} else {
+    var tmp = [];
+    await hubcloud(href, url, tmp, depth);
+    tmp.forEach(function(l) {
+      l.name = "HubDrive " + l.name;
+      pushLink(out, l.name, l.name, l.url, referer, l.quality, l.subtitles);
+    });
+  } else {
     await resolveLink(href, url, out, depth + 1);
   }
 }
@@ -401,7 +393,6 @@ async function hubcloud(url, referer, out, depth) {
   
   var sizeEl = selectFirst(doc, "i#size");
   var size = sizeEl ? text(sizeEl) : "";
-  
   var headEl = selectFirst(doc, "div.card-header");
   var header = headEl ? text(headEl) : "";
   
@@ -442,8 +433,8 @@ async function hubcloud(url, referer, out, depth) {
         pushLink(out, "HubCloud", title, link, realUrl, quality);
       } 
       else if (/10\s*Gbps|S3 Server/i.test(t)) {
-        // Skip entirely. These are Google Drive uploads that break players.
-        return;
+        // [NEW] Attempt to resolve S3 / 10Gbps instead of skipping
+        await resolveLink(link, realUrl, out, depth + 1);
       } 
       else if (depth < 2) {
         await resolveLink(link, realUrl, out, depth + 1);
@@ -453,12 +444,9 @@ async function hubcloud(url, referer, out, depth) {
 }
 
 // =========================================================================
-// [NEW] Ported from the extra smali files
+// Utility Extractors
 // =========================================================================
-
 var QUALITY_HINTS = {}; 
-
-// ---- base64 / UTF-8 / rot13 ----
 var B64CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 function base64Bytes(s) {
@@ -494,7 +482,6 @@ function pen(value) {
   });
 }
 
-// ---- UtilsKt.getRedirectLinks ----
 async function getRedirectLinks(url) {
   try {
     var r = await getText(url, { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" });
@@ -521,13 +508,9 @@ async function getRedirectLinks(url) {
       direct = (body ? text(body) : String(d.body)).trim();
     } catch (e2) { }
     return direct;
-  } catch (e) {
-    log("Error processing links " + e.message);
-    return "";
-  }
+  } catch (e) { log("Error processing links " + e.message); return ""; }
 }
 
-// ---- UtilsKt.cleanTitle ----
 function cleanTitle(title) {
   var cleaned = String(title || "").replace(/[^\x20-\x7E\p{L}\p{N}]/gu, " ").trim();
   var base = cleaned.split("(")[0].trim().replace(/\s+/g, " ");
@@ -541,11 +524,9 @@ function cleanTitle(title) {
   return extras.length ? base + extras.map(function(e) { return " (" + e + ")"; }).join("") : base;
 }
 
-// ---- PixelDrain ----
+// [NEW] Default to pixeldrain.com instead of .dev
 function pixelDrainDownloadUrl(url) {
-  var host = hostOf(url);
-  var mainUrl = /pixeldrain\.dev/i.test(host) ? "https://pixeldrain.dev"
-              : (/pixeldrain\./i.test(host) ? host : "https://pixeldrain.com");
+  var mainUrl = "https://pixeldrain.com";
   if (/download/.test(url)) return url; 
   var clean = String(url).split("#")[0].split("?")[0];
   var m = /\/([^\/]+)$/.exec(clean);
@@ -632,8 +613,7 @@ function aesDecryptBlock(block, ks) {
   }
   addKey(nr);
   for (var round = nr - 1; round >= 1; round--) { invShiftSub(); addKey(round); invMix(); }
-  invShiftSub();
-  addKey(0);
+  invShiftSub(); addKey(0);
   return s;
 }
 
@@ -681,7 +661,6 @@ function vidstackBaseUrl(url, fallback) {
   return m ? m[1].toLowerCase() + "://" + m[2] : fallback; 
 }
 
-// [NEW] Better hash extraction for vidstack URLs
 function vidstackHash(url) {
   var frag = url.indexOf("#") >= 0 ? url.slice(url.lastIndexOf("#") + 1) : "";
   frag = frag.replace(/^\/+/, "").split(/[?&\/]/)[0];
@@ -841,7 +820,6 @@ async function loadSourceNameExtractor(source, url, referer, quality, out, depth
   var tmp = [];
   await resolveLink(url, referer, tmp, depth || 0);
   tmp.forEach(function(l) {
-    // If quality was found on the page but missing in the stream, apply it
     if (quality && (!l.quality || l.quality === "Auto")) {
       l.quality = quality;
       if (l.name && l.name.indexOf(quality) < 0) {
@@ -857,7 +835,6 @@ async function loadSourceNameExtractor(source, url, referer, quality, out, depth
 
 // ---- hbplay ----
 function hbplay(url, referer, out) {
-  // [NEW] Use robust query parser
   var u = queryParam(url, "u");
   if (!u) { log("hbplay: no u= param"); return; }
   var decoded = base64Decode(u);
@@ -865,7 +842,6 @@ function hbplay(url, referer, out) {
     log("hbplay: bad base64 payload");
     return;
   }
-  // [NEW] Use robust query parser for filename
   var tRaw = queryParam(url, "t");
   var filename = tRaw ? base64Decode(tRaw) : "";
   
@@ -903,10 +879,8 @@ async function resolveLink(url, referer, out, depth) {
     return vidstack(url, referer, out, { name: nm });
   }
   
-  if (/streamtape|gofile\.io|doodstream|mixdrop|streamlare|streamhub|mp4upload|filemoon|streamwish|voe\.sx|streamhide|streamvid|dailymotion|youtube\.com|youtu\.be|ok\.ru|viddhidepro|vidhide/i.test(u)) {
-    return;
-  }
-  log("no extractor for " + url);
+  // [NEW] Log unhandled hosts instead of silently dropping them
+  log("UNHANDLED host (CloudStream would extract this): " + url);
 }
 
 // =========================================================================
@@ -991,15 +965,14 @@ function badLink(h) {
 
 function movieLinks(doc, pageUrl) {
   var links = [];
+  // [NEW] Removed the ?id= condition so every non-junk link is kept
   selectAll(doc, ".page-body h3 a, .page-body h4 a, .page-body p a, .page-body div a").forEach(function(a) {
     var href = attr(a, "href").trim();
     var t = text(a);
     if (!href || href[0] === "#" || badLink(href) || /how-to-download/i.test(href)) return;
-    if (href.indexOf("?id=") >= 0 || HOST_RE.test(href) || QUALITY_RE.test(t)) {
-      href = absUrl(pageUrl, href);
-      if (/\d{3,4}\s*p|4k|2160/i.test(t)) QUALITY_HINTS[href] = qualityOf(t);
-      if (links.indexOf(href) < 0) links.push(href);
-    }
+    href = absUrl(pageUrl, href);
+    if (/\d{3,4}\s*p|4k|2160/i.test(t)) QUALITY_HINTS[href] = qualityOf(t);
+    if (links.indexOf(href) < 0) links.push(href);
   });
   return links;
 }
@@ -1059,9 +1032,6 @@ async function getTmdbInfo(tmdbId, mediaType) {
 }
 
 async function getStreams(tmdbId, mediaType, season, episode) {
-  await loadDomains();
-  
-  // Auto-detect the live domain via their official API
   MAIN_URL = await fetchLiveDomain();
   
   var info = await getTmdbInfo(tmdbId, mediaType);
@@ -1089,7 +1059,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
 
   if (!picked) throw new Error("No match on HDHub4U for \"" + info.title + "\"");
   
-  // [NEW] Simpler and robust URL building
   var pageUrl = absUrl(MAIN_URL, picked.permalink).replace(/^https?:\/\/[^\/]+/i, MAIN_URL);
   
   log("Selected: " + cleanTitle(picked.title) + " -> " + pageUrl);
@@ -1100,10 +1069,17 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   if (!links.length) throw new Error("No download links on page");
 
   var out = [];
-  await Promise.all(links.map(function(l) {
-    return loadSourceNameExtractor("", l, pageUrl, QUALITY_HINTS[l] || null, out, 0).catch(function(e) { log("link failed: " + e.message); });
-  }));
+  // [NEW] Resolve with concurrency limit to prevent rate-limit (403) errors
+  await mapLimit(links, 3, function(l) {
+    return loadSourceNameExtractor("", l, pageUrl, QUALITY_HINTS[l] || null, out, 0)
+      .catch(function(e) { log("link failed: " + l + " -> " + e.message); });
+  });
   if (!out.length) throw new Error("No playable links extracted");
+
+  // [NEW] Probe each link before sending to Nuvio so the user doesn't see 403s
+  var probed = await Promise.all(out.map(probeLink));
+  out = out.filter(function(_, i) { return probed[i]; });
+  if (!out.length) throw new Error("All links failed the probe (403/expired)");
 
   var meta = await metaPromise;
   if (meta && meta.title) {
@@ -1111,14 +1087,9 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     out.forEach(function(s) { s.title = tag + " | " + s.title; });
   }
 
-  // Sort: Quality first, then CDN friendliness
+  // Sort: Quality first, no CDN boost
   var qualityRank = function(q) { return parseInt(q, 10) || 0; };
-  var cdnRank = function(u) {
-    if (/r2\.cloudflarestorage\.com/.test(u)) return 400;   
-    if (/\.workers\.dev/.test(u))            return 300;    
-    if (/pixeldrain\./.test(u))              return 200;    
-    return 150;
-  };
+  var cdnRank = function() { return 0; }; // [NEW] Removed workers.dev boost
   out.sort(function(a, b) {
     var dq = qualityRank(b.quality) - qualityRank(a.quality);
     if (dq !== 0) return dq;
