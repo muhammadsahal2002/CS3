@@ -6,7 +6,7 @@
 
 // ================= constants =================
 const HUB_URL      = 'https://movielinkbd.com';
-const FALLBACK_URL = 'https://sefcng.movielinkbd.li';
+const FALLBACK_URL = 'https://uq7x4x.movielinkbd.de';
 const TMDB_API_KEY = '1865f43a0549ca50d341dd9ab8b29f49';
 const TMDB_BASE    = 'https://api.themoviedb.org/3';
 
