@@ -281,21 +281,24 @@ function pushLink(out, name, title, url, referer, quality, subtitles) {
   });
 }
 
-// [NEW] Added timeout to prevent slow hosts from hanging the list
+// [NEW] Stricter probe: rejects HTML pages and only accepts video content-types
 async function probeLink(l, timeoutMs) {
   var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-  var timer = ctrl ? setTimeout(function() { ctrl.abort(); }, timeoutMs || 4000) : null;
+  var timer = ctrl ? setTimeout(function() { ctrl.abort(); }, timeoutMs || 3000) : null;
   try {
     var res = await fetch(l.url, {
       method: "GET",
       redirect: "follow",
-      headers: Object.assign({ "Range": "bytes=0-0" }, l.headers),
+      headers: Object.assign({ "Range": "bytes=0-1023" }, l.headers),
       signal: ctrl ? ctrl.signal : undefined
     });
-    var ok = res.status === 200 || res.status === 206;
+    var type = (res.headers.get("content-type") || "").toLowerCase();
+    var okStatus = res.status === 200 || res.status === 206;
+    var isVideo = /video\/|application\/octet-stream|application\/vnd\.apple\.mpegurl|application\/x-mpegurl|application\/dash\+xml/.test(type);
     try { if (res.body && res.body.cancel) res.body.cancel(); } catch (e) {}
-    if (!ok) log("probe " + res.status + " dropped: " + l.name);
-    return ok;
+    if (!okStatus) { log("probe " + res.status + " dropped: " + l.name); return false; }
+    if (!isVideo) { log("probe not video (" + type + ") dropped: " + l.name); return false; }
+    return true;
   } catch (e) {
     log("probe failed: " + l.name + " (" + e.message + ")");
     return false;
@@ -304,23 +307,22 @@ async function probeLink(l, timeoutMs) {
   }
 }
 
-// [NEW] Probes in parallel and stops early when enough links are found
+// [NEW] Faster probe: 8 workers, stops at `wanted` good links
 async function probeAll(links, wanted) {
   var good = [];
   var idx = 0;
   async function worker() {
     while (idx < links.length && good.length < wanted) {
       var l = links[idx++];
-      if (await probeLink(l)) good.push(l);
+      if (await probeLink(l, 3000)) good.push(l);
     }
   }
   var ws = [];
-  for (var i = 0; i < 6; i++) ws.push(worker());
+  for (var i = 0; i < 8; i++) ws.push(worker());
   await Promise.all(ws);
   return good;
 }
 
-// [NEW] Sorts links by quality
 function sortLinks(list) {
   var qualityRank = function(q) { return parseInt(q, 10) || 0; };
   var cdnRank = function() { return 0; };
@@ -895,6 +897,9 @@ async function resolveLink(url, referer, out, depth) {
     log("redirect page gave no link: " + url);
   }
 
+  // [NEW] Skip Streamtape embed pages before probe
+  if (/streamtape\.[a-z]+\/[ev]\//i.test(u)) { log("streamtape page skipped (needs extractor): " + url); return; }
+
   if (/hubcloud\./.test(u)) return hubcloud(url, referer, out, depth);
   if (/hubdrive\./.test(u)) return hubdrive(url, referer, out, depth);
   if (/hblinks\./.test(u)) return hblinks(url, referer, out, depth);
@@ -1095,16 +1100,15 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   if (!links.length) throw new Error("No download links on page");
 
   var out = [];
-  // [NEW] Increased limit to 5 to speed up resolving
   await mapLimit(links, 5, function(l) {
     return loadSourceNameExtractor("", l, pageUrl, QUALITY_HINTS[l] || null, out, 0)
       .catch(function(e) { log("link failed: " + l + " -> " + e.message); });
   });
   if (!out.length) throw new Error("No playable links extracted");
 
-  // [NEW] Sort first, then probe the best ones, stopping at 12 working links
+  // Sort first, then probe the best ones, stopping at 8 working links
   sortLinks(out);
-  out = await probeAll(out, 12);
+  out = await probeAll(out, 8);
   if (!out.length) throw new Error("All links failed the probe (403/expired)");
 
   var meta = await metaPromise;
@@ -1112,8 +1116,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     var tag = "S" + (season < 10 ? "0" : "") + season + "E" + (episode < 10 ? "0" : "") + episode + " " + meta.title;
     out.forEach(function(s) { s.title = tag + " | " + s.title; });
   }
-
-  // Old sort block removed here
 
   return out;
 }
