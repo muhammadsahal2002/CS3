@@ -209,6 +209,19 @@ function substringAfter(s, d) { var i = s.indexOf(d); return i < 0 ? s : s.slice
 function substringAfterLast(s, d) { var i = s.lastIndexOf(d); return i < 0 ? s : s.slice(i + d.length); }
 function substringBefore(s, d) { var i = s.indexOf(d); return i < 0 ? s : s.slice(0, i); }
 
+// [NEW] Helper to properly parse query parameters without partial matches (e.g. "u=" inside "menu=")
+function queryParam(url, key) {
+  var q = url.indexOf("?") >= 0 ? url.slice(url.indexOf("?") + 1).split("#")[0] : "";
+  var parts = q.split("&");
+  for (var i = 0; i < parts.length; i++) {
+    var kv = parts[i].split("=");
+    if (kv[0] === key) {
+      try { return decodeURIComponent(kv.slice(1).join("=")); } catch (e) { return ""; }
+    }
+  }
+  return "";
+}
+
 async function fetchLiveDomain() {
   // The exact API endpoint from the site's script
   var apiEndpoint = "https://h4.suncdn.org/host/";
@@ -668,12 +681,23 @@ function vidstackBaseUrl(url, fallback) {
   return m ? m[1].toLowerCase() + "://" + m[2] : fallback; 
 }
 
+// [NEW] Better hash extraction for vidstack URLs
+function vidstackHash(url) {
+  var frag = url.indexOf("#") >= 0 ? url.slice(url.lastIndexOf("#") + 1) : "";
+  frag = frag.replace(/^\/+/, "").split(/[?&\/]/)[0];
+  if (!frag) {
+    var parts = url.split("?")[0].split("/").filter(Boolean);
+    frag = parts[parts.length - 1] || "";
+  }
+  return frag;
+}
+
 async function vidstack(url, referer, out, opts) {
   opts = opts || {};
   var name = opts.name || "Vidstack";
   var mainUrl = opts.mainUrl || "https://vidstack.io";
 
-  var hash = substringAfter(substringAfterLast(url, "#"), "/");
+  var hash = vidstackHash(url);
   var base = vidstackBaseUrl(url, mainUrl);
   var r = await getText(base + "/api/v1/video?id=" + hash, { "User-Agent": VIDSTACK_UA });
   var encoded = r.body.trim();
@@ -833,20 +857,18 @@ async function loadSourceNameExtractor(source, url, referer, quality, out, depth
 
 // ---- hbplay ----
 function hbplay(url, referer, out) {
-  var u = substringAfter(url, "u=");
+  // [NEW] Use robust query parser
+  var u = queryParam(url, "u");
   if (!u) { log("hbplay: no u= param"); return; }
-  u = substringBefore(u, "&");
   var decoded = base64Decode(u);
   if (!decoded || !/^https?:\/\//i.test(decoded)) {
     log("hbplay: bad base64 payload");
     return;
   }
-  var tRaw = substringAfter(url, "t=");
-  var filename = "";
-  if (tRaw) {
-    var tB64 = substringBefore(tRaw, "&");
-    try { filename = base64Decode(tB64); } catch (e) { filename = ""; }
-  }
+  // [NEW] Use robust query parser for filename
+  var tRaw = queryParam(url, "t");
+  var filename = tRaw ? base64Decode(tRaw) : "";
+  
   var quality = qualityOf(filename || decoded);
   pushLink(out, "Hbplay", "Hbplay [FSL Server] " + (quality !== "Auto" ? quality : "1080p"), decoded, url, quality);
 }
@@ -1066,14 +1088,10 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   }
 
   if (!picked) throw new Error("No match on HDHub4U for \"" + info.title + "\"");
-  // Ensure the permalink is a full URL before replacing the domain
-var fullPermalink = absUrl(MAIN_URL, picked.permalink);
-var pageUrl = picked.permalink;
-if (pageUrl.indexOf("http") !== 0) {
-  pageUrl = MAIN_URL + (pageUrl.charAt(0) === "/" ? "" : "/") + pageUrl;
-} else {
-  pageUrl = pageUrl.replace(/^https?:\/\/[^\/]+/i, MAIN_URL);
-}
+  
+  // [NEW] Simpler and robust URL building
+  var pageUrl = absUrl(MAIN_URL, picked.permalink).replace(/^https?:\/\/[^\/]+/i, MAIN_URL);
+  
   log("Selected: " + cleanTitle(picked.title) + " -> " + pageUrl);
 
   var doc = await getDoc(pageUrl, SITE_HEADERS);
