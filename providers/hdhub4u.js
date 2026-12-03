@@ -1,4 +1,4 @@
-// hdhub4u.js - HDHub4U for Nuvio (ported from the CloudStream smali)
+// hdhub4u.js - HDHub4U for Nuvio
 "use strict";
 
 // ====== EDIT IF NEEDED ======
@@ -204,7 +204,6 @@ function substringAfter(s, d) { var i = s.indexOf(d); return i < 0 ? s : s.slice
 function substringAfterLast(s, d) { var i = s.lastIndexOf(d); return i < 0 ? s : s.slice(i + d.length); }
 function substringBefore(s, d) { var i = s.indexOf(d); return i < 0 ? s : s.slice(0, i); }
 
-// [NEW] Concurrency limiter to avoid hitting 403s from rate-limiting
 async function mapLimit(items, limit, fn) {
   var i = 0;
   async function worker() {
@@ -219,7 +218,6 @@ async function mapLimit(items, limit, fn) {
   await Promise.all(workers);
 }
 
-// [NEW] Query parameter parser for hbplay
 function queryParam(url, key) {
   var q = url.indexOf("?") >= 0 ? url.slice(url.indexOf("?") + 1).split("#")[0] : "";
   var parts = q.split("&");
@@ -267,7 +265,6 @@ function qualityOf(s) {
   return "Auto";
 }
 
-// [NEW] Allowed googleusercontent so the probe can actually test them instead of blind drop
 function pushLink(out, name, title, url, referer, quality, subtitles) {
   if (!url || !/^https?:\/\//i.test(url)) return;
   for (var i = 0; i < out.length; i++) if (out[i].url === url) return;
@@ -284,22 +281,55 @@ function pushLink(out, name, title, url, referer, quality, subtitles) {
   });
 }
 
-// [NEW] Probe the link before giving it to Nuvio. Drops dead/403 links.
-async function probeLink(l) {
+// [NEW] Added timeout to prevent slow hosts from hanging the list
+async function probeLink(l, timeoutMs) {
+  var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  var timer = ctrl ? setTimeout(function() { ctrl.abort(); }, timeoutMs || 4000) : null;
   try {
     var res = await fetch(l.url, {
       method: "GET",
       redirect: "follow",
-      headers: Object.assign({ "Range": "bytes=0-0" }, l.headers)
+      headers: Object.assign({ "Range": "bytes=0-0" }, l.headers),
+      signal: ctrl ? ctrl.signal : undefined
     });
     var ok = res.status === 200 || res.status === 206;
     try { if (res.body && res.body.cancel) res.body.cancel(); } catch (e) {}
     if (!ok) log("probe " + res.status + " dropped: " + l.name);
     return ok;
   } catch (e) {
-    log("probe error dropped: " + l.name + " (" + e.message + ")");
+    log("probe failed: " + l.name + " (" + e.message + ")");
     return false;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
+}
+
+// [NEW] Probes in parallel and stops early when enough links are found
+async function probeAll(links, wanted) {
+  var good = [];
+  var idx = 0;
+  async function worker() {
+    while (idx < links.length && good.length < wanted) {
+      var l = links[idx++];
+      if (await probeLink(l)) good.push(l);
+    }
+  }
+  var ws = [];
+  for (var i = 0; i < 6; i++) ws.push(worker());
+  await Promise.all(ws);
+  return good;
+}
+
+// [NEW] Sorts links by quality
+function sortLinks(list) {
+  var qualityRank = function(q) { return parseInt(q, 10) || 0; };
+  var cdnRank = function() { return 0; };
+  list.sort(function(a, b) {
+    var dq = qualityRank(b.quality) - qualityRank(a.quality);
+    if (dq !== 0) return dq;
+    return cdnRank(b.url) - cdnRank(a.url);
+  });
+  return list;
 }
 
 // ---- Hubdrive ----
@@ -433,7 +463,6 @@ async function hubcloud(url, referer, out, depth) {
         pushLink(out, "HubCloud", title, link, realUrl, quality);
       } 
       else if (/10\s*Gbps|S3 Server/i.test(t)) {
-        // [NEW] Attempt to resolve S3 / 10Gbps instead of skipping
         await resolveLink(link, realUrl, out, depth + 1);
       } 
       else if (depth < 2) {
@@ -524,7 +553,6 @@ function cleanTitle(title) {
   return extras.length ? base + extras.map(function(e) { return " (" + e + ")"; }).join("") : base;
 }
 
-// [NEW] Default to pixeldrain.com instead of .dev
 function pixelDrainDownloadUrl(url) {
   var mainUrl = "https://pixeldrain.com";
   if (/download/.test(url)) return url; 
@@ -879,7 +907,6 @@ async function resolveLink(url, referer, out, depth) {
     return vidstack(url, referer, out, { name: nm });
   }
   
-  // [NEW] Log unhandled hosts instead of silently dropping them
   log("UNHANDLED host (CloudStream would extract this): " + url);
 }
 
@@ -965,7 +992,6 @@ function badLink(h) {
 
 function movieLinks(doc, pageUrl) {
   var links = [];
-  // [NEW] Removed the ?id= condition so every non-junk link is kept
   selectAll(doc, ".page-body h3 a, .page-body h4 a, .page-body p a, .page-body div a").forEach(function(a) {
     var href = attr(a, "href").trim();
     var t = text(a);
@@ -1069,16 +1095,16 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   if (!links.length) throw new Error("No download links on page");
 
   var out = [];
-  // [NEW] Resolve with concurrency limit to prevent rate-limit (403) errors
-  await mapLimit(links, 3, function(l) {
+  // [NEW] Increased limit to 5 to speed up resolving
+  await mapLimit(links, 5, function(l) {
     return loadSourceNameExtractor("", l, pageUrl, QUALITY_HINTS[l] || null, out, 0)
       .catch(function(e) { log("link failed: " + l + " -> " + e.message); });
   });
   if (!out.length) throw new Error("No playable links extracted");
 
-  // [NEW] Probe each link before sending to Nuvio so the user doesn't see 403s
-  var probed = await Promise.all(out.map(probeLink));
-  out = out.filter(function(_, i) { return probed[i]; });
+  // [NEW] Sort first, then probe the best ones, stopping at 12 working links
+  sortLinks(out);
+  out = await probeAll(out, 12);
   if (!out.length) throw new Error("All links failed the probe (403/expired)");
 
   var meta = await metaPromise;
@@ -1087,15 +1113,8 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     out.forEach(function(s) { s.title = tag + " | " + s.title; });
   }
 
-  // Sort: Quality first, no CDN boost
-  var qualityRank = function(q) { return parseInt(q, 10) || 0; };
-  var cdnRank = function() { return 0; }; // [NEW] Removed workers.dev boost
-  out.sort(function(a, b) {
-    var dq = qualityRank(b.quality) - qualityRank(a.quality);
-    if (dq !== 0) return dq;
-    return cdnRank(b.url) - cdnRank(a.url);
-  });
-  
+  // Old sort block removed here
+
   return out;
 }
 
