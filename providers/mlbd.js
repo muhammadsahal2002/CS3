@@ -7,9 +7,11 @@
  *   1. script#mlbdInlinePlayerData (encoded manifest, decoded here)
  *   2. Fallback: player iframe (#mlbdHdFrame or src*="/p/") → window.__PD2 JSON
  *
- * Link verification:
- *   - HLS: playlist is fetched, duration summed, first segment range-tested
- *   - MP4: range request checks status and total size
+ * Link verification (only passing links are returned):
+ *   - MP4 / direct: range request checks status and total size
+ *   - HLS: playlist duration must be long enough, and three sampled segments
+ *     (first, middle, last) must each be a real size (not a 1-second stub)
+ *   - MP4 entries are listed before HLS entries
  *
  * Matches the CloudStream provider where verified from the smali:
  *   - mg token only applied when the CDN host contains "fsldownload"
@@ -28,8 +30,10 @@ const MAX_ATTEMPTS        = 6;
 const FETCH_TIMEOUT_MS    = 20000;
 
 // Verification thresholds
-const VERIFY_MIN_SECONDS   = 300;                // HLS shorter than this is treated as a preview
-const VERIFY_MIN_MP4_BYTES = 20 * 1024 * 1024;   // MP4 smaller than this is treated as a preview
+const VERIFY_MIN_SECONDS       = 300;               // HLS shorter than this is a preview
+const VERIFY_SAMPLE_SEGMENTS   = 3;                 // segments sampled from each playlist
+const VERIFY_MIN_SEGMENT_BYTES = 100 * 1024;        // a real segment is far larger than this
+const VERIFY_MIN_MP4_BYTES     = 20 * 1024 * 1024;  // MP4 smaller than this is a preview
 
 const BASE_HEADERS = {
   'sec-ch-ua':          '"Brave";v="155", "Chromium";v="155", "Not(A:Brand";v="24"',
@@ -639,10 +643,23 @@ async function rangeStatus(url, headers) {
   return { status: res.status, type, total, isPlaylist };
 }
 
-// Parses an M3U8 text. Returns total seconds, segment count, first segment URL, first variant URL.
+// Downloads one segment and returns its real byte size.
+async function segmentBytes(url, headers) {
+  const res = await fetchWithTimeout(url, { headers, redirect: 'follow' }, 15000);
+  if (res.status !== 200 && res.status !== 206) return { status: res.status, bytes: 0 };
+  let bytes = Number(res.headers.get('content-length')) || 0;
+  try {
+    const buf = await res.arrayBuffer();
+    bytes = buf.byteLength;
+  } catch (e) {}
+  return { status: res.status, bytes };
+}
+
+// Parses an M3U8 text. Returns total seconds, segment URLs, first variant URL.
 function parseM3u8(text, baseUrl) {
   const lines = text.split(/\r?\n/);
-  let seconds = 0, segments = 0, firstSeg = null, variant = null;
+  let seconds = 0, variant = null;
+  const segUrls = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line) continue;
@@ -653,35 +670,47 @@ function parseM3u8(text, baseUrl) {
       }
     } else if (line.indexOf('#EXTINF') === 0) {
       seconds += parseFloat(line.slice(8)) || 0;
-      segments++;
-      if (!firstSeg) {
-        for (let j = i + 1; j < lines.length; j++) {
-          const nxt = lines[j].trim();
-          if (nxt && nxt[0] !== '#') { firstSeg = absoluteUrl(baseUrl, nxt); break; }
-        }
+      for (let j = i + 1; j < lines.length; j++) {
+        const nxt = lines[j].trim();
+        if (nxt && nxt[0] !== '#') { segUrls.push(absoluteUrl(baseUrl, nxt)); break; }
       }
     }
   }
-  return { seconds, segments, firstSeg, variant };
+  return { seconds, segUrls, variant };
 }
 
+// Checks duration, then downloads a few spread-out segments and checks their real size.
 async function verifyHlsPlaylist(text, baseUrl, headers) {
   let parsed = parseM3u8(text, baseUrl);
-  if (!parsed.segments && parsed.variant) {
+  if (!parsed.segUrls.length && parsed.variant) {
     const v = await fetchText(parsed.variant, headers);
     if (v.status !== 200 || v.text.indexOf('#EXTM3U') < 0) return verdict(false, 'variant HTTP ' + v.status);
     parsed = parseM3u8(v.text, v.url);
   }
-  if (!parsed.segments || !parsed.firstSeg) return verdict(false, 'no segments in playlist');
-
-  const seg = await rangeStatus(parsed.firstSeg, headers);
-  if (seg.status !== 200 && seg.status !== 206) return verdict(false, 'first segment HTTP ' + seg.status);
+  if (!parsed.segUrls.length) return verdict(false, 'no segments in playlist');
 
   const secs = Math.round(parsed.seconds);
   if (secs < VERIFY_MIN_SECONDS) {
-    return verdict(false, 'only ' + secs + 's (' + parsed.segments + ' segment(s))');
+    return verdict(false, 'only ' + secs + 's (' + parsed.segUrls.length + ' segment(s))');
   }
-  return verdict(true, secs + 's, ' + parsed.segments + ' segments');
+
+  // Sample first, middle and last segment
+  const n = parsed.segUrls.length;
+  const picks = [];
+  for (let k = 0; k < VERIFY_SAMPLE_SEGMENTS; k++) {
+    const idx = n === 1 ? 0 : Math.floor((k * (n - 1)) / (VERIFY_SAMPLE_SEGMENTS - 1));
+    if (picks.indexOf(idx) < 0) picks.push(idx);
+  }
+  for (let p = 0; p < picks.length; p++) {
+    const seg = await segmentBytes(parsed.segUrls[picks[p]], headers);
+    if (seg.status !== 200 && seg.status !== 206) {
+      return verdict(false, 'segment ' + picks[p] + ' HTTP ' + seg.status);
+    }
+    if (seg.bytes < VERIFY_MIN_SEGMENT_BYTES) {
+      return verdict(false, 'segment ' + picks[p] + ' only ' + Math.round(seg.bytes / 1024) + ' KB');
+    }
+  }
+  return verdict(true, secs + 's, ' + n + ' segments, sizes OK');
 }
 
 async function verifyLink(link, referer) {
@@ -701,7 +730,7 @@ async function verifyLink(link, referer) {
   return verdict(true, first.total ? Math.round(first.total / 1048576) + ' MB' : 'size unknown');
 }
 
-// Runs verification on each link in order. Returns the links that passed.
+// Runs verification on each link. Returns only the links that passed.
 async function verifyLinks(links) {
   const good = [];
   for (let i = 0; i < links.length; i++) {
@@ -734,6 +763,8 @@ async function generateLinks(blob) {
     const type = link.indexOf('.m3u8') >= 0 ? 'HLS' : 'VIDEO';
     out.push({ quality: q, label, url: link, type, referer: base + '/', verifyNote: null });
   }
+  // Direct files first, then HLS
+  out.sort((a, b) => (a.type === 'VIDEO' ? 0 : 1) - (b.type === 'VIDEO' ? 0 : 1));
   return out;
 }
 
@@ -792,17 +823,15 @@ async function tryOneCandidate(card, tmdbDetails, mediaType, seasonNum, episodeN
   }
   if (!links.length) { log('  ✗ no links'); return null; }
 
-  // Verify before returning. If nothing passes, keep the unverified list so
-  // the result is still visible and the log shows why it failed.
+  // Only links that pass verification are kept. If none pass, try the next candidate.
   const verified = await verifyLinks(links);
-  if (verified.length) {
-    links = verified;
-  } else {
-    log('  ! no link passed verification, keeping unverified list');
+  if (!verified.length) {
+    log('  ✗ no link passed verification');
+    return null;
   }
 
-  log('  ✓ ' + links.length + ' stream(s)');
-  return { detail, target, links, card };
+  log('  ✓ ' + verified.length + ' verified stream(s)');
+  return { detail, target, links: verified, card };
 }
 
 // ================= controller =================
@@ -878,11 +907,11 @@ async function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
     const q = Number(l.quality) || 0;
     const note = l.verifyNote ? ' (' + l.verifyNote + ')' : '';
     return {
-      name:     'MovieLinkBD',
-      title:    showLabel + ' — ' + l.label + note,
-      url:      l.url,
-      quality:  q > 0 ? q + 'p' : 'Auto',
-      headers:  streamHeaders(l.referer),
+      name:      'MovieLinkBD',
+      title:     showLabel + ' — ' + l.label + note,
+      url:       l.url,
+      quality:   q > 0 ? q + 'p' : 'Auto',
+      headers:   streamHeaders(l.referer),
       subtitles: [],
       provider:  'movielinkbd',
     };
