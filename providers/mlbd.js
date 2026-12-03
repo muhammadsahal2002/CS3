@@ -2,6 +2,10 @@
  * movielinkbd — Nuvio plugin (QuickJS-safe)
  *
  * getStreams(tmdbId, mediaType, season, episode) → stream array
+ *
+ * Detail page lookup order:
+ *   1. script#mlbdInlinePlayerData (encoded manifest, decoded here)
+ *   2. Fallback: player iframe (#mlbdHdFrame or src*="/p/") → window.__PD2 JSON
  */
 
 // ================= constants =================
@@ -47,7 +51,6 @@ const STOPWORDS = new Set(['the','a','an','of','and','or','in','on','at','to','f
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 function base64ToBytes(str) {
   const clean = String(str).replace(/[^A-Za-z0-9+/=]/g, '');
-  const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
   const out = [];
   let buf = 0, bits = 0;
   for (let i = 0; i < clean.length; i++) {
@@ -412,44 +415,103 @@ async function withMgToken(link, base) {
   return prefix + '?' + (query ? mg + '&' + query : mg);
 }
 
-// ================= detail =================
-async function loadDetail(url) {
-  const base = await resolveBase();
-  let fixedUrl = url;
-  try {
-    const u = new URL(url);
-    if (u.host.indexOf('movielinkbd') >= 0) {
-      const bu = new URL(base);
-      fixedUrl = bu.protocol + '//' + bu.host + u.pathname + u.search;
-    }
-  } catch {}
-
-  log('loading detail:', fixedUrl);
-  const { html } = await httpGetHtml(fixedUrl, { 'Referer': base + '/' });
-  log('  detail page:', html.length + 'B');
-
-  let player = null;
+// ================= player data: inline manifest =================
+// Reads script#mlbdInlinePlayerData and decodes it. Returns parsed object or null.
+function readInlineManifest(html) {
   const scriptM = html.match(/<script\b[^>]*id="mlbdInlinePlayerData"[^>]*>([\s\S]*?)<\/script>/i);
-  if (scriptM) {
-    const openTag = scriptM[0].slice(0, scriptM[0].indexOf('>') + 1);
-    const seed = attrOf(openTag, 'data-s');
-    const rep  = attrOf(openTag, 'data-r');
-    log('  manifest seed:', seed ? 'yes' : 'no', '| repeat:', rep || '0');
-    try {
-      const decoded = decodeManifest(scriptM[1], seed, rep);
-      log('  manifest decoded:', decoded.length + 'B');
-      player = JSON.parse(decoded);
-    } catch (e) { log('  manifest decode FAILED:', e.message || e); }
-  } else {
+  if (!scriptM) {
     log('  WARN: no mlbdInlinePlayerData script');
+    return null;
   }
+  const openTag = scriptM[0].slice(0, scriptM[0].indexOf('>') + 1);
+  const seed = attrOf(openTag, 'data-s');
+  const rep  = attrOf(openTag, 'data-r');
+  log('  manifest seed:', seed ? 'yes' : 'no', '| repeat:', rep || '0');
+  try {
+    const decoded = decodeManifest(scriptM[1], seed, rep);
+    log('  manifest decoded:', decoded.length + 'B');
+    return JSON.parse(decoded);
+  } catch (e) {
+    log('  manifest decode FAILED:', e.message || e);
+    return null;
+  }
+}
 
-  let title = null;
-  const h1m = html.match(/<div[^>]*class="movie-info-view"[^>]*>[\s\S]*?<h1[^>]*>([\s\S]*?)<\/h1>/i);
-  if (h1m) title = trimOrNull(stripTags(h1m[1]));
-  if (!title && player) title = trimOrNull(player.title);
-  log('  title:', title);
+// ================= player data: fallback iframe (window.__PD2) =================
+// Brace-matched, string-aware extraction of the object assigned to window.__PD2
+function extractPD2(html) {
+  const key = html.indexOf('window.__PD2');
+  if (key < 0) return null;
+  const start = html.indexOf('{', key);
+  if (start < 0) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let i = start; i < html.length; i++) {
+    const c = html[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === '{') depth++;
+    else if (c === '}') {
+      depth--;
+      if (depth === 0) {
+        try { return JSON.parse(html.slice(start, i + 1)); }
+        catch (e) { log('  __PD2 JSON parse failed: ' + (e.message || e)); return null; }
+      }
+    }
+  }
+  return null;
+}
 
+// Converts __PD2 episodes into the same blob format used by the inline path
+function episodesFromPD2(pd) {
+  const out = [];
+  const eps = (pd && pd.episodes) || [];
+  for (let i = 0; i < eps.length; i++) {
+    const ep = eps[i];
+    const links = [];
+    if (ep.master) links.push('0|HLS Auto|' + ep.master);
+    if (ep.mp4)    links.push('0|MP4 Original|' + ep.mp4);
+    if (!links.length) continue;
+    out.push({
+      name:   trimOrNull(ep.label) || ('Episode ' + (i + 1)),
+      season: (typeof ep.season === 'number') ? ep.season : 1,
+      number: (typeof ep.number === 'number') ? ep.number : (i + 1),
+      data:   links.join('\n'),
+    });
+  }
+  return out;
+}
+
+// Fetches the player iframe from the detail page and reads window.__PD2 from it
+async function episodesFromFrame(detailHtml, detailUrl) {
+  const tagM = detailHtml.match(/<iframe\b[^>]*(?:id="mlbdHdFrame"|src="[^"]*\/p\/[^"]*"|src='[^']*\/p\/[^']*')[^>]*>/i);
+  if (!tagM) {
+    log('  no player iframe on detail page');
+    return [];
+  }
+  const src = absoluteUrl(detailUrl, attrOf(tagM[0], 'src'));
+  if (!src) return [];
+  log('  player frame:', src);
+
+  const r = await httpGet(src, { 'Referer': detailUrl, 'Sec-Fetch-Dest': 'iframe' });
+  log('  frame status:', r.status, r.text.length + 'B');
+
+  const pd = extractPD2(r.text);
+  if (!pd) {
+    log('  window.__PD2 not found or not parsed');
+    return [];
+  }
+  const eps = episodesFromPD2(pd);
+  log('  episodes from __PD2:', eps.length);
+  return eps;
+}
+
+// ================= detail =================
+function episodesFromManifest(player) {
   const episodes = [];
   const epArr = (player && player.episodes) || [];
   log('  episodes in manifest:', epArr.length);
@@ -475,6 +537,46 @@ async function loadDetail(url) {
       data:   links.join('\n'),
     });
   }
+  return episodes;
+}
+
+async function loadDetail(url) {
+  const base = await resolveBase();
+  let fixedUrl = url;
+  try {
+    const u = new URL(url);
+    if (u.host.indexOf('movielinkbd') >= 0) {
+      const bu = new URL(base);
+      fixedUrl = bu.protocol + '//' + bu.host + u.pathname + u.search;
+    }
+  } catch {}
+
+  log('loading detail:', fixedUrl);
+  const { html } = await httpGetHtml(fixedUrl, { 'Referer': base + '/' });
+  log('  detail page:', html.length + 'B');
+
+  // 1) Inline manifest
+  const player = readInlineManifest(html);
+  let episodes = episodesFromManifest(player);
+
+  // 2) Fallback: player iframe → window.__PD2
+  if (!episodes.length) {
+    log('  no episodes from inline manifest, trying player iframe');
+    try {
+      episodes = await episodesFromFrame(html, fixedUrl);
+    } catch (e) {
+      log('  iframe fallback failed: ' + (e.message || e));
+      episodes = [];
+    }
+  }
+
+  // Title
+  let title = null;
+  const h1m = html.match(/<div[^>]*class="movie-info-view"[^>]*>[\s\S]*?<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  if (h1m) title = trimOrNull(stripTags(h1m[1]));
+  if (!title && player) title = trimOrNull(player.title);
+  log('  title:', title);
+
   episodes.sort((a, b) => (a.season - b.season) || (a.number - b.number));
   log('  usable episodes:', episodes.length);
 
