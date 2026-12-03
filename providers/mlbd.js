@@ -6,6 +6,15 @@
  * Detail page lookup order:
  *   1. script#mlbdInlinePlayerData (encoded manifest, decoded here)
  *   2. Fallback: player iframe (#mlbdHdFrame or src*="/p/") → window.__PD2 JSON
+ *
+ * Link verification:
+ *   - HLS: playlist is fetched, duration summed, first segment range-tested
+ *   - MP4: range request checks status and total size
+ *
+ * Matches the CloudStream provider where verified from the smali:
+ *   - mg token only applied when the CDN host contains "fsldownload"
+ *   - quality 0 or missing → "Auto" (not "0p")
+ *   - __PD2 master/mp4 used only when they start with "http"
  */
 
 // ================= constants =================
@@ -17,6 +26,10 @@ const TMDB_BASE    = 'https://api.themoviedb.org/3';
 const MIN_SCORE_TO_TRY    = 200;
 const MAX_ATTEMPTS        = 6;
 const FETCH_TIMEOUT_MS    = 20000;
+
+// Verification thresholds
+const VERIFY_MIN_SECONDS   = 300;                // HLS shorter than this is treated as a preview
+const VERIFY_MIN_MP4_BYTES = 20 * 1024 * 1024;   // MP4 smaller than this is treated as a preview
 
 const BASE_HEADERS = {
   'sec-ch-ua':          '"Brave";v="155", "Chromium";v="155", "Not(A:Brand";v="24"',
@@ -403,11 +416,14 @@ async function mgToken(host, base) {
   } catch (e) { log('mgToken(' + host + ') failed: ' + (e.message || e)); return null; }
 }
 
+// Smali behaviour: the mg token is only added when the CDN host contains "fsldownload"
+// (case-insensitive). Every other link is returned unchanged.
 async function withMgToken(link, base) {
   const m = link.match(CDN_STREAM_RE);
   if (!m) return link;
   if (link.indexOf('mg=') >= 0) return link;
   const prefix = m[1], host = m[2], qs = m[3];
+  if (host.toLowerCase().indexOf('fsldownload') < 0) return link;
   const token = await mgToken(host, base);
   if (!token) return link;
   const mg = 'mg=' + urlEncode(token);
@@ -466,15 +482,20 @@ function extractPD2(html) {
   return null;
 }
 
-// Converts __PD2 episodes into the same blob format used by the inline path
+// Converts __PD2 episodes into the same blob format used by the inline path.
+// Matches the smali's linksOf: a URL is used only if it starts with "http".
 function episodesFromPD2(pd) {
   const out = [];
   const eps = (pd && pd.episodes) || [];
   for (let i = 0; i < eps.length; i++) {
     const ep = eps[i];
     const links = [];
-    if (ep.master) links.push('0|HLS Auto|' + ep.master);
-    if (ep.mp4)    links.push('0|MP4 Original|' + ep.mp4);
+    if (typeof ep.master === 'string' && ep.master.indexOf('http') === 0) {
+      links.push('0|HLS Auto|' + ep.master);
+    }
+    if (typeof ep.mp4 === 'string' && ep.mp4.indexOf('http') === 0) {
+      links.push('0|MP4 Original|' + ep.mp4);
+    }
     if (!links.length) continue;
     out.push({
       name:   trimOrNull(ep.label) || ('Episode ' + (i + 1)),
@@ -583,7 +604,124 @@ async function loadDetail(url) {
   return { title, url: fixedUrl, type: typeFromUrl(fixedUrl), episodes };
 }
 
+// ================= stream verification =================
+function verdict(ok, reason) { return { ok, reason }; }
+
+// Headers used for playback checks. Referer matches the smali's loadLinks.
+function streamHeaders(referer) {
+  return { 'User-Agent': BASE_HEADERS['User-Agent'], 'Referer': referer };
+}
+
+// Full-body text fetch (used for playlists)
+async function fetchText(url, headers) {
+  const res = await fetchWithTimeout(url, { headers, redirect: 'follow' }, 15000);
+  const text = res.status < 400 ? await res.text() : '';
+  return { status: res.status, url: res.url || url, text };
+}
+
+// Range request for the first 1 KB. Reads text only when the response looks like a playlist.
+async function rangeStatus(url, headers) {
+  const res = await fetchWithTimeout(url, {
+    headers: Object.assign({}, headers, { 'Range': 'bytes=0-1023' }),
+    redirect: 'follow',
+  }, 12000);
+  const type = (res.headers.get('content-type') || '').toLowerCase();
+  const cr   = res.headers.get('content-range') || '';
+  const total = Number((cr.match(/\/(\d+)\s*$/) || [])[1]) || 0;
+  const maybeText = /mpegurl|text\//.test(type) || (total > 0 && total < 2097152) || /\.m3u8/i.test(url);
+  let isPlaylist = false;
+  if (maybeText && res.status < 400) {
+    const sniff = await res.text();
+    isPlaylist = sniff.indexOf('#EXTM3U') >= 0;
+  } else {
+    try { if (res.body && res.body.cancel) res.body.cancel(); } catch (e) {}
+  }
+  return { status: res.status, type, total, isPlaylist };
+}
+
+// Parses an M3U8 text. Returns total seconds, segment count, first segment URL, first variant URL.
+function parseM3u8(text, baseUrl) {
+  const lines = text.split(/\r?\n/);
+  let seconds = 0, segments = 0, firstSeg = null, variant = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    if (line.indexOf('#EXT-X-STREAM-INF') === 0) {
+      for (let j = i + 1; j < lines.length; j++) {
+        const nxt = lines[j].trim();
+        if (nxt && nxt[0] !== '#') { if (!variant) variant = absoluteUrl(baseUrl, nxt); break; }
+      }
+    } else if (line.indexOf('#EXTINF') === 0) {
+      seconds += parseFloat(line.slice(8)) || 0;
+      segments++;
+      if (!firstSeg) {
+        for (let j = i + 1; j < lines.length; j++) {
+          const nxt = lines[j].trim();
+          if (nxt && nxt[0] !== '#') { firstSeg = absoluteUrl(baseUrl, nxt); break; }
+        }
+      }
+    }
+  }
+  return { seconds, segments, firstSeg, variant };
+}
+
+async function verifyHlsPlaylist(text, baseUrl, headers) {
+  let parsed = parseM3u8(text, baseUrl);
+  if (!parsed.segments && parsed.variant) {
+    const v = await fetchText(parsed.variant, headers);
+    if (v.status !== 200 || v.text.indexOf('#EXTM3U') < 0) return verdict(false, 'variant HTTP ' + v.status);
+    parsed = parseM3u8(v.text, v.url);
+  }
+  if (!parsed.segments || !parsed.firstSeg) return verdict(false, 'no segments in playlist');
+
+  const seg = await rangeStatus(parsed.firstSeg, headers);
+  if (seg.status !== 200 && seg.status !== 206) return verdict(false, 'first segment HTTP ' + seg.status);
+
+  const secs = Math.round(parsed.seconds);
+  if (secs < VERIFY_MIN_SECONDS) {
+    return verdict(false, 'only ' + secs + 's (' + parsed.segments + ' segment(s))');
+  }
+  return verdict(true, secs + 's, ' + parsed.segments + ' segments');
+}
+
+async function verifyLink(link, referer) {
+  const headers = streamHeaders(referer);
+  const first = await rangeStatus(link, headers);
+  if (first.status !== 200 && first.status !== 206) return verdict(false, 'HTTP ' + first.status);
+
+  if (first.isPlaylist) {
+    const pl = await fetchText(link, headers);
+    if (pl.status !== 200 || pl.text.indexOf('#EXTM3U') < 0) return verdict(false, 'playlist HTTP ' + pl.status);
+    return verifyHlsPlaylist(pl.text, pl.url, headers);
+  }
+
+  if (first.total && first.total < VERIFY_MIN_MP4_BYTES) {
+    return verdict(false, 'file only ' + Math.round(first.total / 1048576) + ' MB');
+  }
+  return verdict(true, first.total ? Math.round(first.total / 1048576) + ' MB' : 'size unknown');
+}
+
+// Runs verification on each link in order. Returns the links that passed.
+async function verifyLinks(links) {
+  const good = [];
+  for (let i = 0; i < links.length; i++) {
+    const l = links[i];
+    try {
+      const v = await verifyLink(l.url, l.referer);
+      log('  verify ' + l.label + ': ' + (v.ok ? 'OK' : 'FAIL') + ' (' + v.reason + ')');
+      if (v.ok) {
+        l.verifyNote = v.reason;
+        good.push(l);
+      }
+    } catch (e) {
+      log('  verify ' + l.label + ': error ' + (e.message || e));
+    }
+  }
+  return good;
+}
+
 // ================= link generation =================
+// Matches the smali's loadLinks: type is M3U8 only when the URL contains ".m3u8".
 async function generateLinks(blob) {
   const base = await resolveBase();
   const out = [];
@@ -594,7 +732,7 @@ async function generateLinks(blob) {
     const q = parts[0], label = parts[1], rawLink = parts.slice(2).join('|');
     const link = await withMgToken(rawLink, base);
     const type = link.indexOf('.m3u8') >= 0 ? 'HLS' : 'VIDEO';
-    out.push({ quality: q, label, url: link, type, referer: base + '/' });
+    out.push({ quality: q, label, url: link, type, referer: base + '/', verifyNote: null });
   }
   return out;
 }
@@ -653,6 +791,16 @@ async function tryOneCandidate(card, tmdbDetails, mediaType, seasonNum, episodeN
     return null;
   }
   if (!links.length) { log('  ✗ no links'); return null; }
+
+  // Verify before returning. If nothing passes, keep the unverified list so
+  // the result is still visible and the log shows why it failed.
+  const verified = await verifyLinks(links);
+  if (verified.length) {
+    links = verified;
+  } else {
+    log('  ! no link passed verification, keeping unverified list');
+  }
+
   log('  ✓ ' + links.length + ' stream(s)');
   return { detail, target, links, card };
 }
@@ -726,18 +874,19 @@ async function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
     ? details._title + ' S' + target.season + 'E' + target.number
     : details._title;
 
-  return links.map(l => ({
-    name:     'MovieLinkBD',
-    title:    showLabel + ' — ' + l.label,
-    url:      l.url,
-    quality:  l.quality + 'p',
-    headers: {
-      'Referer':    l.referer,
-      'User-Agent': BASE_HEADERS['User-Agent'],
-    },
-    subtitles: [],
-    provider:  'movielinkbd',
-  }));
+  return links.map(l => {
+    const q = Number(l.quality) || 0;
+    const note = l.verifyNote ? ' (' + l.verifyNote + ')' : '';
+    return {
+      name:     'MovieLinkBD',
+      title:    showLabel + ' — ' + l.label + note,
+      url:      l.url,
+      quality:  q > 0 ? q + 'p' : 'Auto',
+      headers:  streamHeaders(l.referer),
+      subtitles: [],
+      provider:  'movielinkbd',
+    };
+  });
 }
 
 // ================= exports =================
