@@ -146,7 +146,7 @@
       "version": "1.0.0",
       "author": "You",
       "supportedTypes": ["movie", "tv"],
-      "filename": "providers/banglaplex.js",
+      "filename": "providers/test.js",
       "enabled": true,
       "hasSettings": true,
       "formats": ["mp4"],
