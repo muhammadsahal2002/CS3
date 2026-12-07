@@ -1,10 +1,9 @@
-// netflix_tv.js – Netflix (nf) – TV Version with Native Audio
+// netflix_tv.js – Netflix (nf) – TV Version
 "use strict";
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
 const TMDB_BASE = "https://api.themoviedb.org/3";
 
-// Cloudflare Worker (per-IP token store)
 const CF_URL = "https://nftoken.taharimbadhon27.workers.dev/";
 const CF_KEY = "wx9am76cgk";
 
@@ -24,7 +23,6 @@ const DEFAULT_HEADERS = {
   "Connection": "keep-alive"
 };
 
-// ---------- State ----------
 let usertoken = null;
 let tokenFetchedAt = 0;
 const TOKEN_TTL_MS = 30 * 60 * 1000;
@@ -32,7 +30,6 @@ const TOKEN_TTL_MS = 30 * 60 * 1000;
 function log(m) { console.log("[NetflixTV] " + m); }
 function now() { return Date.now(); }
 
-// ---------- Settings getter (Nuvio SCRAPER_SETTINGS) ----------
 function getSetting(key, defaultVal) {
   try {
     const settings = globalThis.SCRAPER_SETTINGS || {};
@@ -42,7 +39,6 @@ function getSetting(key, defaultVal) {
   }
 }
 
-// ---------- Title & Language Helpers ----------
 function langPriority(title) {
   const t = (title || "").toLowerCase();
   if (/\bhindi\b/.test(t)) return 100;
@@ -55,7 +51,6 @@ function normalizeTitleForSearch(s) {
   return String(s || "").replace(/[^a-zA-Z0-9\s]/g, "").replace(/\s+/g, " ").trim();
 }
 
-// ---------- OTP Token Management ----------
 async function cfLoad() {
   try {
     const r = await fetch(CF_URL, { headers: { "x-key": CF_KEY } });
@@ -123,7 +118,6 @@ async function ensureToken() {
   return usertoken;
 }
 
-// ---------- API Helpers ----------
 function baseHeaders(extra = {}) {
   const h = { ...DEFAULT_HEADERS, "ott": "nf", "x-requested-with": "NetmirrorNewTV v1.0" };
   if (usertoken) h["usertoken"] = usertoken;
@@ -137,7 +131,6 @@ async function fetchJson(url, extraHeaders = {}) {
   return r.json();
 }
 
-// ---------- TMDB ----------
 async function getTmdbInfo(tmdbId, mediaType) {
   const ep = mediaType === "movie" ? "movie" : "tv";
   const url = `${TMDB_BASE}/${ep}/${tmdbId}?api_key=${TMDB_API_KEY}&append_to_response=alternative_titles`;
@@ -175,7 +168,6 @@ function tmdbTitles(d) {
   return out;
 }
 
-// ---------- TV Site Endpoints ----------
 async function search(query) {
   const url = `${BASE_URL}/search.php?s=${encodeURIComponent(query)}`;
   const d = await fetchJson(url);
@@ -232,7 +224,6 @@ async function getPlayer(id) {
   return d;
 }
 
-// ---------- Smart Selection ----------
 const SEL_TAG_RE = /^(hindi|english|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|gujarati|urdu|dubbed|dual audio|multi audio|\d{4}|season\s*\d+|s\d+|part\s*\d+)\b/i;
 const SEL_STOP = { the: 1, a: 1, an: 1, and: 1, mtv: 1, netflix: 1, bbc: 1, hbo: 1, amazon: 1 };
 
@@ -299,6 +290,7 @@ async function selectBest(results, info, isMovieType, season) {
     let score = ts + selYearBonus(iy, wantYear, isMovieType) + Math.round(langPriority(x.it.t) / 10);
     
     if (!isMovieType) {
+      // FIX: Parse "Season 21 (16 EP)" -> 21
       const has = (post.season || []).some(s => {
         const n = parseInt(String(s.s).replace(/^season\s*/i, ""), 10);
         return n === season;
@@ -337,7 +329,6 @@ async function pickMatch(results, info, isMovieType, season) {
   throw new Error("No matching " + (isMovieType ? "movie" : "series") + " for \"" + info.title + "\"");
 }
 
-// ---------- HLS Master Playlist Parser ----------
 function parseAttrs(s) {
   const out = {};
   const re = /([A-Z0-9\-]+)=("[^"]*"|[^,]*)/g;
@@ -411,38 +402,34 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   if (isMovieType) {
     contentId = post.main_id || item.id;
   } else {
-    const seasons = post.season || [];
-    let seasonId = null;
-    for (const s of seasons) {
-      const n = parseInt(String(s.s).replace(/^season\s*/i, ""), 10);
-      if (n === season) { seasonId = s.id; break; }
+    // EXACT SAME LOGIC AS MOBILE VERSION, JUST PARSING TV SEASON STRINGS
+    const seasonList = post.season || [];
+    let targetSeasonId = null;
+    for (const s of seasonList) {
+      if (parseInt(String(s.s).replace(/^season\s*/i, ""), 10) === season) {
+        targetSeasonId = s.id;
+        break;
+      }
     }
-    if (!seasonId) throw new Error("Season " + season + " not found");
+    if (!targetSeasonId) throw new Error(`Season ${season} not found`);
+    log(`Season ID: ${targetSeasonId}`);
 
-    let episodes = await getEpisodes(seasonId);
-    if (!episodes.length) throw new Error("No episodes for season " + season);
+    const episodes = await getEpisodes(targetSeasonId);
+    if (!episodes.length) throw new Error(`No episodes for season ${season}`);
 
-    // Filter strictly by season info tag (e.g. "S1")
-    const seasonEpisodes = episodes.filter(ep => {
-      if (!ep.info || !ep.info[1]) return true; 
-      const epSeasonNum = parseInt(String(ep.info[1]).replace(/^S/i, ""), 10);
-      return epSeasonNum === season;
-    });
-
-    let target = null;
-    for (const ep of seasonEpisodes) {
-      const epNum = parseInt(String(ep.ep).replace(/^E/i, ""), 10);
-      if (epNum === episode) { target = ep; break; }
+    let targetEp = null;
+    for (const ep of episodes) {
+      const epNum = parseInt(String(ep.ep).replace(/^E/i, ''), 10);
+      if (epNum === episode) { targetEp = ep; break; }
     }
-
-    if (!target) throw new Error("Episode " + episode + " not found in Season " + season);
-    log("Found: " + target.t + " (ID: " + target.id + ")");
-    contentId = target.id;
+    if (!targetEp) throw new Error(`Episode ${episode} not found`);
+    log(`Found episode: ${targetEp.t} (ID: ${targetEp.id})`);
+    contentId = targetEp.id;
   }
 
   const player = await getPlayer(contentId);
   
-  // Fetch the raw M3U8 text
+  // Fetch the raw M3U8 text just to parse available resolutions/subtitles
   const masterRes = await fetch(player.video_link, {
     headers: { "User-Agent": UA, "Referer": REFERER, "X-Requested-With": "NetmirrorNewTV v1.0" }
   });
@@ -492,7 +479,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   return streams;
 }
 
-// ---------- Settings Schema ----------
 async function onSettings() {
   return [
     { type: "header", label: "Netflix TV Configuration" },
