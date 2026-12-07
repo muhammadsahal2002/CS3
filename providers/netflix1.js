@@ -1,4 +1,4 @@
-// netflix_tv.js – Netflix (nf) – TV Version with OTP & Audio Parsing
+// netflix_tv.js – Netflix (nf) – TV Version with Native Audio
 "use strict";
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -43,7 +43,7 @@ function getSetting(key, defaultVal) {
   }
 }
 
-// ---------- Language & Search helpers ----------
+// ---------- Title & Language Helpers ----------
 function langPriority(title) {
   const t = (title || "").toLowerCase();
   if (/\bhindi\b/.test(t)) return 100;
@@ -351,13 +351,7 @@ function parseAttrs(s) {
   return out;
 }
 
-async function parseMasterPlaylist(masterUrl) {
-  const r = await fetch(masterUrl, {
-    headers: { "User-Agent": UA, "Referer": REFERER, "X-Requested-With": "NetmirrorNewTV v1.0" }
-  });
-  if (!r.ok) throw new Error("Master playlist HTTP " + r.status);
-  const text = await r.text();
-
+function parseMasterPlaylistText(text, masterUrl) {
   const variants = [];
   const audioTracks = [];
   const subs = [];
@@ -435,7 +429,13 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   }
 
   const player = await getPlayer(contentId);
-  const master = await parseMasterPlaylist(player.video_link);
+  
+  // Fetch the raw M3U8 text just to parse available resolutions/subtitles
+  const masterRes = await fetch(player.video_link, {
+    headers: { "User-Agent": UA, "Referer": REFERER, "X-Requested-With": "NetmirrorNewTV v1.0" }
+  });
+  const rawM3U8 = await masterRes.text();
+  const master = parseMasterPlaylistText(rawM3U8, player.video_link);
 
   const subtitles = master.subs.map(s => ({
     url: new URL(s.uri, player.video_link).href,
@@ -451,43 +451,29 @@ async function getStreams(tmdbId, mediaType, season, episode) {
 
   const streams = [];
 
-  // Loop through video qualities (1080p, 720p, etc.)
+  // Generate stream options. We pass the Master URL so ExoPlayer
+  // natively populates the 25+ audio tracks in the menu.
   for (const v of master.variants) {
     const label = v.h ? `${v.h}p` : `${Math.round(v.bw / 1000)}kbps`;
-    
-    // If no separate audio tracks exist, fallback to default video stream
-    if (master.audioTracks.length === 0) {
-      streams.push({
-        name: `Netflix [${label}]`,
-        title: `Netflix - ${label}`,
-        quality: label,
-        url: v.url,
-        headers: streamHeaders,
-        subtitles
-      });
-    } else {
-      // Loop through audio tracks (English, Hindi)
-      for (const a of master.audioTracks) {
-        if (!a.uri) continue;
-        const audioUrl = new URL(a.uri, player.video_link).href;
-        
-        // Attach audio track to video stream
-        const finalUrl = `${v.url}${v.url.includes('?') ? '&' : '?'}audio=${encodeURIComponent(audioUrl)}`;
-        
-        let lang = a.name || a.language || "Unknown";
-        if (lang.toLowerCase() === 'eng') lang = 'English';
-        if (lang.toLowerCase() === 'hin') lang = 'Hindi';
+    streams.push({
+      name: `Netflix [${label}]`,
+      title: `Netflix - ${label}`,
+      quality: label,
+      url: player.video_link, 
+      headers: streamHeaders,
+      subtitles
+    });
+  }
 
-        streams.push({
-          name: `Netflix [${label} ${lang}]`,
-          title: `Netflix - ${label} (${lang})`,
-          quality: label,
-          url: finalUrl,
-          headers: streamHeaders,
-          subtitles
-        });
-      }
-    }
+  if (streams.length === 0) {
+    streams.push({
+      name: "Netflix [Auto]",
+      title: "Netflix - Auto",
+      quality: "Auto",
+      url: player.video_link,
+      headers: streamHeaders,
+      subtitles
+    });
   }
 
   return streams;
