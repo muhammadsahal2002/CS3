@@ -246,7 +246,6 @@ async function selectBest(results, info, isMovieType, season) {
     let score = ts + selYearBonus(iy, wantYear, isMovieType) + Math.round(langPriority(x.it.t) / 10);
     
     if (!isMovieType) {
-      // FIX: Parse "Season 21 (16 EP)" -> 21
       const has = (post.season || []).some(s => {
         const n = parseInt(String(s.s).replace(/^season\s*/i, ""), 10);
         return n === season;
@@ -360,36 +359,29 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   if (isMovieType) {
     contentId = post.main_id || item.id;
   } else {
-    const seasons = post.season || [];
-    let seasonId = null;
-    for (const s of seasons) {
-      // FIX: Parse "Season 21 (16 EP)" -> 21
-      const n = parseInt(String(s.s).replace(/^season\s*/i, ""), 10);
-      if (n === season) { seasonId = s.id; break; }
+    // EXACT SAME LOGIC AS MOBILE/NETFLIX VERSION
+    const seasonList = post.season || [];
+    let targetSeasonId = null;
+    for (const s of seasonList) {
+      if (parseInt(String(s.s).replace(/^season\s*/i, ""), 10) === season) {
+        targetSeasonId = s.id;
+        break;
+      }
     }
-    if (!seasonId) throw new Error("Season " + season + " not found");
+    if (!targetSeasonId) throw new Error(`Season ${season} not found`);
+    log(`Season ID: ${targetSeasonId}`);
 
-    // 1. Force fetching episodes from the API for this specific season
-    let episodes = await getEpisodes(seasonId);
-    if (!episodes.length) throw new Error("No episodes for season " + season);
+    const episodes = await getEpisodes(targetSeasonId);
+    if (!episodes.length) throw new Error(`No episodes for season ${season}`);
 
-    // 2. Force filter to ONLY this season's episodes using the info tag (e.g. "S1")
-    const seasonEpisodes = episodes.filter(ep => {
-      if (!ep.info || !ep.info[1]) return true; 
-      const epSeasonNum = parseInt(String(ep.info[1]).replace(/^S/i, ""), 10);
-      return epSeasonNum === season;
-    });
-
-    // 3. Find the exact episode
-    let target = null;
-    for (const ep of seasonEpisodes) {
-      const epNum = parseInt(String(ep.ep).replace(/^E/i, ""), 10);
-      if (epNum === episode) { target = ep; break; }
+    let targetEp = null;
+    for (const ep of episodes) {
+      const epNum = parseInt(String(ep.ep).replace(/^E/i, ''), 10);
+      if (epNum === episode) { targetEp = ep; break; }
     }
-
-    if (!target) throw new Error("Episode " + episode + " not found in Season " + season);
-    log("Found: " + target.t + " (ID: " + target.id + ")");
-    contentId = target.id;
+    if (!targetEp) throw new Error(`Episode ${episode} not found`);
+    log(`Found episode: ${targetEp.t} (ID: ${targetEp.id})`);
+    contentId = targetEp.id;
   }
 
   const player = await getPlayer(contentId);
