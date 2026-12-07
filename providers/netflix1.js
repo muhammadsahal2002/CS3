@@ -4,8 +4,7 @@
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
 const TMDB_BASE = "https://api.themoviedb.org/3";
 
-// Cloudflare Worker (token source) - stores per-IP OTP + usertoken
-// Expects { otp: "111111", usertoken: "xxxx::yyyy::ts::db", expiry: <ms> }
+// Cloudflare Worker (per-IP token store)
 const CF_URL = "https://nftoken.taharimbadhon27.workers.dev/";
 const CF_KEY = "wx9am76cgk";
 
@@ -27,15 +26,33 @@ const DEFAULT_HEADERS = {
 };
 
 // ---------- state ----------
-let tokenCache = null;      // { usertoken, otp, expiry }
-let usertoken = null;       // "aaa::bbb::ts::db"
-let otpValue = null;        // "111111"
+let tokenCache = null;
+let usertoken = null;
+let otpValue = null;
 let tokenFetchedAt = 0;
-const TOKEN_TTL_MS = 30 * 60 * 1000; // 30 minutes (otp tokens are short-lived)
+const TOKEN_TTL_MS = 30 * 60 * 1000;
 
 function log(m) { console.log("[NetflixTV] " + m); }
 function now() { return Date.now(); }
-function ts() { return Math.floor(Date.now() / 1000); }
+
+// ---------- Nuvio settings accessor ----------
+// Reads the OTP the user entered in Nuvio provider settings (manifest id="otp").
+function getSetting(key) {
+  try {
+    if (globalThis.settings && globalThis.settings[key] != null)
+      return globalThis.settings[key];
+    if (globalThis.__PLUGIN_SETTINGS__ && globalThis.__PLUGIN_SETTINGS__[key] != null)
+      return globalThis.__PLUGIN_SETTINGS__[key];
+    if (globalThis.__settings && globalThis.__settings[key] != null)
+      return globalThis.__settings[key];
+    if (typeof module !== "undefined" && module.settings && module.settings[key] != null)
+      return module.settings[key];
+    if (typeof process !== "undefined" && process.env &&
+        process.env["NETFLIX_NF_" + key.toUpperCase()] != null)
+      return process.env["NETFLIX_NF_" + key.toUpperCase()];
+  } catch (e) {}
+  return null;
+}
 
 // ---------- Title/language helpers ----------
 function langPriority(title) {
@@ -49,7 +66,7 @@ function normalizeTitleForSearch(s) {
   return String(s || "").replace(/[^a-zA-Z0-9\s]/g, "").replace(/\s+/g, " ").trim();
 }
 
-// ---------- Cloudflare: get stored OTP + usertoken (per-IP) ----------
+// ---------- Cloudflare: per-IP OTP + usertoken store ----------
 async function cfLoad() {
   try {
     const r = await fetch(CF_URL, { headers: { "x-key": CF_KEY } });
@@ -58,10 +75,9 @@ async function cfLoad() {
     const rec = j.record || j;
     if (!rec || !rec.usertoken) return null;
     if (rec.expiry && rec.expiry <= now()) { log("CF token expired"); return null; }
-    // sanity check usertoken shape: aaa::bbb::ts::db
     const parts = String(rec.usertoken).split("::");
     if (parts.length < 3) { log("CF token malformed"); return null; }
-    log("Token loaded from Cloudflare (otp=" + rec.otp + ")");
+    log("Token loaded from CF (otp=" + rec.otp + ")");
     return rec;
   } catch (e) {
     log("CF load failed: " + e.message);
@@ -76,13 +92,13 @@ async function cfSave(rec) {
       headers: { "x-key": CF_KEY, "Content-Type": "application/json" },
       body: JSON.stringify(rec)
     });
-    log("Token saved to Cloudflare");
+    log("Token saved to CF");
   } catch (e) {
     log("CF save failed: " + e.message);
   }
 }
 
-// Exchange OTP -> usertoken against the site
+// OTP -> usertoken via otp.php
 async function exchangeOtp(otp) {
   const url = SITE_ORIGIN + "/newtv/otp.php";
   const headers = { ...DEFAULT_HEADERS, "otp": String(otp) };
@@ -96,21 +112,19 @@ async function exchangeOtp(otp) {
   return j;
 }
 
-// Compute expiry from usertoken payload (the ::ts:: field is unix seconds, 12h window)
 function expiryFromToken(tok) {
   const parts = String(tok).split("::");
   if (parts.length >= 3 && /^\d{10}$/.test(parts[2])) {
-    // token timestamp + 12h - 5min safety
     return Number(parts[2]) * 1000 + 12 * 3600 * 1000 - 5 * 60 * 1000;
   }
   return now() + 6 * 3600 * 1000;
 }
 
-// Main token resolver: cached -> CF -> require configured OTP -> exchange
+// Main token resolver: cached -> CF -> OTP from settings -> exchange
 async function ensureToken() {
   if (usertoken && (now() - tokenFetchedAt) < TOKEN_TTL_MS) return usertoken;
 
-  // 1) try CF (per-IP persistent)
+  // 1) Try CF (per-IP persistent)
   const cf = await cfLoad();
   if (cf && cf.usertoken) {
     usertoken = cf.usertoken;
@@ -120,19 +134,17 @@ async function ensureToken() {
     return usertoken;
   }
 
-  // 2) need an OTP. Prefer one configured in Nuvio settings.
-  const configured = (typeof globalThis !== "undefined" && globalThis.NETFLIX_NF_OTP)
-    || (typeof process !== "undefined" && process.env && process.env.NETFLIX_NF_OTP)
-    || null;
-
-  if (!configured) {
+  // 2) OTP from Nuvio manifest setting
+  const raw = getSetting("otp");
+  if (!raw) {
     throw new Error(
-      "Netflix TV requires an OTP. Set NETFLIX_NF_OTP in settings (6-digit code from the site)."
+      "Netflix TV: OTP setting is empty. Open provider settings in Nuvio " +
+      "and enter the 6-digit code from the TV site."
     );
   }
-  const cleaned = String(configured).trim();
+  const cleaned = String(raw).trim();
   if (!/^\d{4,8}$/.test(cleaned)) {
-    throw new Error("Configured OTP is not numeric: '" + cleaned + "'");
+    throw new Error("Netflix TV: OTP must be numeric, got '" + cleaned + "'");
   }
 
   log("Exchanging OTP " + cleaned + " for usertoken...");
@@ -140,11 +152,7 @@ async function ensureToken() {
   usertoken = j.usertoken;
   otpValue = cleaned;
   tokenFetchedAt = now();
-  tokenCache = {
-    otp: cleaned,
-    usertoken,
-    expiry: expiryFromToken(usertoken)
-  };
+  tokenCache = { otp: cleaned, usertoken, expiry: expiryFromToken(usertoken) };
   await cfSave(tokenCache);
   return usertoken;
 }
@@ -172,8 +180,7 @@ async function getTmdbInfo(tmdbId, mediaType) {
   const year = d.release_date ? d.release_date.substring(0, 4)
     : d.first_air_date ? d.first_air_date.substring(0, 4) : "";
   return {
-    title,
-    year,
+    title, year,
     originalTitle: d.original_title || d.original_name || "",
     titles: tmdbTitles(d)
   };
@@ -199,8 +206,7 @@ async function addSeasonInfo(info, tmdbId, season) {
     info.seasonYear = d.air_date ? String(d.air_date).substring(0, 4) : "";
     if (!name || /^season\s*\d+$/i.test(name)) return;
     const bare = name.replace(/^season\s*\d+\s*[:\-]?\s*/i, "").trim() || name;
-    const variants = [info.title + " " + bare, bare, name];
-    variants.forEach(t => {
+    [info.title + " " + bare, bare, name].forEach(t => {
       if (t && info.seasonTitles.indexOf(t) < 0) info.seasonTitles.push(t);
       if (t && info.titles.indexOf(t) < 0) info.titles.push(t);
     });
@@ -208,7 +214,7 @@ async function addSeasonInfo(info, tmdbId, season) {
   } catch (e) {}
 }
 
-// ---------- Net52/TV endpoints ----------
+// ---------- Site endpoints ----------
 async function search(query) {
   const url = `${BASE_URL}/search.php?s=${encodeURIComponent(query)}`;
   const d = await fetchJson(url);
@@ -246,7 +252,7 @@ async function getPlayer(id) {
   return d;
 }
 
-// ---------- Smart selection (same logic as mobile) ----------
+// ---------- Smart selection ----------
 const SEL_TAG_RE = /^(hindi|english|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|gujarati|urdu|dubbed|dual audio|multi audio|\d{4}|season\s*\d+|s\d+|part\s*\d+)\b/i;
 const SEL_STOP = { the: 1, a: 1, an: 1, and: 1, mtv: 1, netflix: 1, bbc: 1, hbo: 1, amazon: 1 };
 
@@ -314,7 +320,6 @@ async function selectBest(results, info, isMovieType, season) {
     let score = ts + selYearBonus(iy, wantYear, isMovieType) + Math.round(langPriority(x.it.t) / 10);
 
     if (!isMovieType) {
-      // season strings look like "Season 1 (13 EP)" -> parse number
       const has = (post.season || []).some(s => {
         const n = parseInt(String(s.s).replace(/^season\s*/i, ""), 10);
         return n === season;
@@ -357,7 +362,19 @@ async function pickMatch(results, info, isMovieType, season) {
   throw new Error("No matching " + (isMovieType ? "movie" : "series") + " for \"" + info.title + "\"");
 }
 
-// ---------- HLS master -> pick best variant ----------
+// ---------- HLS master -> variants + subs ----------
+function parseAttrs(s) {
+  const out = {};
+  const re = /([A-Z0-9\-]+)=("[^"]*"|[^,]*)/g;
+  let m;
+  while ((m = re.exec(s))) {
+    let v = m[2];
+    if (v.startsWith('"') && v.endsWith('"')) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
+}
+
 async function parseMasterPlaylist(masterUrl) {
   const r = await fetch(masterUrl, {
     headers: {
@@ -370,22 +387,14 @@ async function parseMasterPlaylist(masterUrl) {
   const text = await r.text();
 
   const variants = [];
-  const audioTracks = [];
   const subs = [];
-
   const lines = text.split(/\r?\n/);
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (line.startsWith("#EXT-X-MEDIA:")) {
       const attrs = parseAttrs(line.slice("#EXT-X-MEDIA:".length));
-      if (attrs.TYPE === "AUDIO") {
-        audioTracks.push({
-          name: attrs.NAME || attrs.LANGUAGE || "audio",
-          language: attrs.LANGUAGE || "",
-          default: attrs.DEFAULT === "YES",
-          uri: attrs.URI || ""
-        });
-      } else if (attrs.TYPE === "SUBTITLES") {
+      if (attrs.TYPE === "SUBTITLES") {
         subs.push({
           name: attrs.NAME || attrs.LANGUAGE || "sub",
           language: attrs.LANGUAGE || "",
@@ -397,34 +406,18 @@ async function parseMasterPlaylist(masterUrl) {
       const attrs = parseAttrs(line.slice("#EXT-X-STREAM-INF:".length));
       const nextUrl = (lines[i + 1] || "").trim();
       if (!nextUrl || nextUrl.startsWith("#")) continue;
-      let w = 0, h = 0;
+      let h = 0;
       if (attrs.RESOLUTION && attrs.RESOLUTION.indexOf("x") > 0) {
-        const p = attrs.RESOLUTION.split("x");
-        w = parseInt(p[0], 10);
-        h = parseInt(p[1], 10);
+        h = parseInt(attrs.RESOLUTION.split("x")[1], 10);
       }
       variants.push({
         bw: parseInt(attrs.BANDWIDTH || "0", 10),
-        w, h,
+        h,
         url: new URL(nextUrl, masterUrl).href
       });
     }
   }
-
-  // HLS "attribute-string" parser
-  function parseAttrs(s) {
-    const out = {};
-    const re = /([A-Z0-9\-]+)=("[^"]*"|[^,]*)/g;
-    let m;
-    while ((m = re.exec(s))) {
-      let v = m[2];
-      if (v.startsWith('"') && v.endsWith('"')) v = v.slice(1, -1);
-      out[m[1]] = v;
-    }
-    return out;
-  }
-
-  return { variants, audioTracks, subs, masterUrl };
+  return { variants, subs, masterUrl };
 }
 
 // ---------- Main getStreams ----------
@@ -436,7 +429,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   if (!isMovieType) await addSeasonInfo(info, tmdbId, season);
   log(`TMDB: "${info.title}" (${info.year}) [${isMovieType ? "Movie" : "Series"}]`);
 
-  // Search (with normalize fallback)
   let results = await search(info.title).catch(() => []);
   if (!results.length) {
     const norm = normalizeTitleForSearch(info.title);
@@ -449,7 +441,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   const { item, post } = pick;
   log(`Selected: "${item.t}" (${post.year}) type=${post.type}`);
 
-  // Resolve content id
   let contentId;
   if (isMovieType) {
     contentId = post.main_id || item.id;
@@ -463,11 +454,8 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     }
     if (!seasonId) throw new Error("Season " + season + " not found");
 
-    // Some posts include a preview page of episodes; otherwise fetch full list
     let episodes = (post.episodes || []).filter(e => e && e.ep && e.id);
-    if (!episodes.length || episodes.some(e => e.ep === undefined)) {
-      episodes = await getEpisodes(seasonId);
-    }
+    if (!episodes.length) episodes = await getEpisodes(seasonId);
     if (!episodes.length) throw new Error("No episodes for season " + season);
 
     const target = episodes.find(e => parseInt(String(e.ep).replace(/^E/i, ""), 10) === episode);
@@ -476,14 +464,11 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     contentId = target.id;
   }
 
-  // Get signed video_link
   const player = await getPlayer(contentId);
   log("Video link: " + player.video_link.slice(0, 90) + "...");
 
-  // Fetch master playlist to enumerate real variants + audio/subs
   const master = await parseMasterPlaylist(player.video_link);
 
-  // Build subtitle track URLs (from master SUBTITLES group)
   const subtitles = master.subs.map(s => ({
     url: new URL(s.uri, player.video_link).href,
     language: s.name || s.language || "Unknown",
@@ -496,7 +481,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     "X-Requested-With": "NetmirrorNewTV v1.0"
   };
 
-  // If no variant list, fall back to master URL directly
   if (!master.variants.length) {
     return [{
       name: "Netflix",
@@ -508,7 +492,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     }];
   }
 
-  // One stream per quality, each pointing at the direct variant URL
   const sorted = master.variants.sort((a, b) => b.bw - a.bw);
   return sorted.map(v => {
     const label = v.h ? (v.h + "p") : (Math.round(v.bw / 1000) + "kbps");
