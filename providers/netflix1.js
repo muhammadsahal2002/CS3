@@ -1,10 +1,9 @@
-// netflix_tv.js – Netflix (nf) – TV version with OTP auth
+// providers/netflix1.js – Netflix (nf) – TV version with OTP auth
 "use strict";
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
 const TMDB_BASE = "https://api.themoviedb.org/3";
 
-// Cloudflare Worker (per-IP token store)
 const CF_URL = "https://nftoken.taharimbadhon27.workers.dev/";
 const CF_KEY = "wx9am76cgk";
 
@@ -32,19 +31,17 @@ let otpValue = null;
 let tokenFetchedAt = 0;
 const TOKEN_TTL_MS = 30 * 60 * 1000;
 
-function log(m) { console.log("[NetflixTV] " + m); }
-function now() { return Date.now(); }
+// ---------- settings (this is how Nuvio injects settings for hasSettings:true) ----------
+// Nuvio reads `module.exports.settings` and calls getStreams(tmdbId, mediaType, season, episode, settings)
+// Some builds also expose them via globalThis.settings — we check both.
+let injectedSettings = null;
 
-// ---------- Nuvio settings accessor ----------
-// Reads the OTP the user entered in Nuvio provider settings (manifest id="otp").
 function getSetting(key) {
   try {
-    if (globalThis.settings && globalThis.settings[key] != null)
-      return globalThis.settings[key];
+    if (injectedSettings && injectedSettings[key] != null) return injectedSettings[key];
+    if (globalThis.settings && globalThis.settings[key] != null) return globalThis.settings[key];
     if (globalThis.__PLUGIN_SETTINGS__ && globalThis.__PLUGIN_SETTINGS__[key] != null)
       return globalThis.__PLUGIN_SETTINGS__[key];
-    if (globalThis.__settings && globalThis.__settings[key] != null)
-      return globalThis.__settings[key];
     if (typeof module !== "undefined" && module.settings && module.settings[key] != null)
       return module.settings[key];
     if (typeof process !== "undefined" && process.env &&
@@ -53,6 +50,9 @@ function getSetting(key) {
   } catch (e) {}
   return null;
 }
+
+function log(m) { console.log("[NetflixTV] " + m); }
+function now() { return Date.now(); }
 
 // ---------- Title/language helpers ----------
 function langPriority(title) {
@@ -98,7 +98,6 @@ async function cfSave(rec) {
   }
 }
 
-// OTP -> usertoken via otp.php
 async function exchangeOtp(otp) {
   const url = SITE_ORIGIN + "/newtv/otp.php";
   const headers = { ...DEFAULT_HEADERS, "otp": String(otp) };
@@ -124,35 +123,41 @@ function expiryFromToken(tok) {
 async function ensureToken() {
   if (usertoken && (now() - tokenFetchedAt) < TOKEN_TTL_MS) return usertoken;
 
-  // 1) Try CF (per-IP persistent)
+  // 1) CF (per-IP persistent)
   const cf = await cfLoad();
-  if (cf && cf.usertoken) {
+  const rawSetting = getSetting("otp");
+  const settingOtp = rawSetting != null ? String(rawSetting).trim() : null;
+
+  // If CF record exists AND the OTP the user currently has configured matches (or user has none),
+  // reuse the CF token — this avoids re-OTP on every call.
+  if (cf && cf.usertoken && (!settingOtp || !cf.otp || settingOtp === String(cf.otp))) {
     usertoken = cf.usertoken;
-    otpValue = cf.otp || null;
+    otpValue = cf.otp || settingOtp || null;
     tokenFetchedAt = now();
     tokenCache = cf;
     return usertoken;
   }
 
-  // 2) OTP from Nuvio manifest setting
-  const raw = getSetting("otp");
-  if (!raw) {
+  // 2) Need OTP from the user's setting
+  if (!settingOtp) {
     throw new Error(
-      "Netflix TV: OTP setting is empty. Open provider settings in Nuvio " +
+      "Netflix TV: OTP setting is empty. Open this provider's settings in Nuvio " +
       "and enter the 6-digit code from the TV site."
     );
   }
-  const cleaned = String(raw).trim();
-  if (!/^\d{4,8}$/.test(cleaned)) {
-    throw new Error("Netflix TV: OTP must be numeric, got '" + cleaned + "'");
+  if (!/^\d{4,8}$/.test(settingOtp)) {
+    throw new Error("Netflix TV: OTP must be numeric, got '" + settingOtp + "'");
   }
 
-  log("Exchanging OTP " + cleaned + " for usertoken...");
-  const j = await exchangeOtp(cleaned);
+  // 3) Exchange OTP -> usertoken
+  log("Exchanging OTP " + settingOtp + " for usertoken...");
+  const j = await exchangeOtp(settingOtp);
   usertoken = j.usertoken;
-  otpValue = cleaned;
+  otpValue = settingOtp;
   tokenFetchedAt = now();
-  tokenCache = { otp: cleaned, usertoken, expiry: expiryFromToken(usertoken) };
+  tokenCache = { otp: settingOtp, usertoken, expiry: expiryFromToken(usertoken) };
+
+  // 4) Persist per-IP
   await cfSave(tokenCache);
   return usertoken;
 }
@@ -362,7 +367,7 @@ async function pickMatch(results, info, isMovieType, season) {
   throw new Error("No matching " + (isMovieType ? "movie" : "series") + " for \"" + info.title + "\"");
 }
 
-// ---------- HLS master -> variants + subs ----------
+// ---------- HLS master ----------
 function parseAttrs(s) {
   const out = {};
   const re = /([A-Z0-9\-]+)=("[^"]*"|[^,]*)/g;
@@ -421,7 +426,15 @@ async function parseMasterPlaylist(masterUrl) {
 }
 
 // ---------- Main getStreams ----------
-async function getStreams(tmdbId, mediaType, season, episode) {
+async function getStreams(tmdbId, mediaType, season, episode, settings) {
+  // Capture settings injected by Nuvio (most builds pass them as 5th arg).
+  if (settings && typeof settings === "object") injectedSettings = settings;
+  else if (season && typeof season === "object" && !Array.isArray(season) && episode == null) {
+    // Some builds pass settings as 3rd arg when mediaType is movie.
+    injectedSettings = season;
+    season = null;
+  }
+
   await ensureToken();
 
   const info = await getTmdbInfo(tmdbId, mediaType);
@@ -506,4 +519,21 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   });
 }
 
-module.exports = { getStreams };
+// ---------- Settings schema (Nuvio reads this for hasSettings:true) ----------
+module.exports = {
+  getStreams,
+  settings: [
+    {
+      key: "otp",
+      label: "OTP Code",
+      type: "string",
+      placeholder: "6-digit code from the TV site",
+      description:
+        "Open https://tv.imgcdn.kim/newtv/ on any browser to get the 6-digit OTP. " +
+        "Once entered, the token is cached per-IP and reused until it expires (~12h).",
+      required: true,
+      secret: false,
+      default: ""
+    }
+  ]
+};
