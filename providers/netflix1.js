@@ -1,9 +1,10 @@
-// providers/netflix1.js – Netflix (nf) – TV version with OTP auth
+// netflix_tv.js – Netflix (nf) – TV Version with OTP & Audio Parsing
 "use strict";
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
 const TMDB_BASE = "https://api.themoviedb.org/3";
 
+// Cloudflare Worker (per-IP token store)
 const CF_URL = "https://nftoken.taharimbadhon27.workers.dev/";
 const CF_KEY = "wx9am76cgk";
 
@@ -11,8 +12,7 @@ const BASE_URL = "https://tv.imgcdn.kim/newtv";
 const SITE_ORIGIN = "https://tv.imgcdn.kim";
 const REFERER = "https://net52.cc";
 
-const UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0 /OS.GatuNewTV v1.0";
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0 /OS.GatuNewTV v1.0";
 
 const DEFAULT_HEADERS = {
   "User-Agent": UA,
@@ -24,17 +24,16 @@ const DEFAULT_HEADERS = {
   "Connection": "keep-alive"
 };
 
-// ---------- state ----------
-let tokenCache = null;
+// ---------- State ----------
 let usertoken = null;
-let otpValue = null;
 let tokenFetchedAt = 0;
 const TOKEN_TTL_MS = 30 * 60 * 1000;
 
 function log(m) { console.log("[NetflixTV] " + m); }
 function now() { return Date.now(); }
+function getTimestamp() { return Math.floor(Date.now() / 1000); }
 
-// ---------- Settings getter (reads from Nuvio's SCRAPER_SETTINGS) ----------
+// ---------- Settings getter (Nuvio SCRAPER_SETTINGS) ----------
 function getSetting(key, defaultVal) {
   try {
     const settings = globalThis.SCRAPER_SETTINGS || {};
@@ -44,7 +43,7 @@ function getSetting(key, defaultVal) {
   }
 }
 
-// ---------- Title/language helpers ----------
+// ---------- Language & Search helpers ----------
 function langPriority(title) {
   const t = (title || "").toLowerCase();
   if (/\bhindi\b/.test(t)) return 100;
@@ -52,27 +51,24 @@ function langPriority(title) {
   if (!/\b(tamil|telugu|malayalam|kannada|bengali|marathi)\b/.test(t)) return 50;
   return 10;
 }
+
 function normalizeTitleForSearch(s) {
   return String(s || "").replace(/[^a-zA-Z0-9\s]/g, "").replace(/\s+/g, " ").trim();
 }
 
-// ---------- Cloudflare: per-IP OTP + usertoken store ----------
+// ---------- OTP Token Management ----------
 async function cfLoad() {
   try {
     const r = await fetch(CF_URL, { headers: { "x-key": CF_KEY } });
-    if (!r.ok) { log("CF load HTTP " + r.status); return null; }
+    if (!r.ok) return null;
     const j = JSON.parse(await r.text());
     const rec = j.record || j;
     if (!rec || !rec.usertoken) return null;
-    if (rec.expiry && rec.expiry <= now()) { log("CF token expired"); return null; }
+    if (rec.expiry && rec.expiry <= now()) return null;
     const parts = String(rec.usertoken).split("::");
-    if (parts.length < 3) { log("CF token malformed"); return null; }
-    log("Token loaded from CF (otp=" + rec.otp + ")");
+    if (parts.length < 3) return null;
     return rec;
-  } catch (e) {
-    log("CF load failed: " + e.message);
-    return null;
-  }
+  } catch (e) { return null; }
 }
 
 async function cfSave(rec) {
@@ -83,9 +79,7 @@ async function cfSave(rec) {
       body: JSON.stringify(rec)
     });
     log("Token saved to CF");
-  } catch (e) {
-    log("CF save failed: " + e.message);
-  }
+  } catch (e) {}
 }
 
 async function exchangeOtp(otp) {
@@ -94,10 +88,7 @@ async function exchangeOtp(otp) {
   const r = await fetch(url, { headers });
   if (!r.ok) throw new Error("otp.php HTTP " + r.status);
   const j = await r.json();
-  if (!j.usertoken) {
-    const msg = j.pub_msg || "invalid OTP";
-    throw new Error("OTP exchange failed: " + msg);
-  }
+  if (!j.usertoken) throw new Error("OTP exchange failed: " + (j.pub_msg || "invalid OTP"));
   return j;
 }
 
@@ -112,41 +103,28 @@ function expiryFromToken(tok) {
 async function ensureToken() {
   if (usertoken && (now() - tokenFetchedAt) < TOKEN_TTL_MS) return usertoken;
 
-  // 1) Try CF
   const cf = await cfLoad();
   const settingOtp = getSetting("otp", "");
   const cleanedOtp = settingOtp ? String(settingOtp).trim() : null;
 
   if (cf && cf.usertoken && (!cleanedOtp || !cf.otp || cleanedOtp === String(cf.otp))) {
     usertoken = cf.usertoken;
-    otpValue = cf.otp || cleanedOtp || null;
     tokenFetchedAt = now();
-    tokenCache = cf;
     return usertoken;
   }
 
-  // 2) Need OTP from settings
-  if (!cleanedOtp) {
-    throw new Error("Netflix TV: OTP is empty. Go to settings and enter the 6-digit code.");
-  }
-  if (!/^\d{4,8}$/.test(cleanedOtp)) {
-    throw new Error("Netflix TV: OTP must be numeric, got '" + cleanedOtp + "'");
-  }
+  if (!cleanedOtp) throw new Error("OTP is empty. Go to settings and enter the 6-digit code.");
+  if (!/^\d{4,8}$/.test(cleanedOtp)) throw new Error("OTP must be numeric.");
 
-  // 3) Exchange
-  log("Exchanging OTP " + cleanedOtp + " for usertoken...");
+  log("Exchanging OTP " + cleanedOtp + "...");
   const j = await exchangeOtp(cleanedOtp);
   usertoken = j.usertoken;
-  otpValue = cleanedOtp;
   tokenFetchedAt = now();
-  tokenCache = { otp: cleanedOtp, usertoken, expiry: expiryFromToken(usertoken) };
-
-  // 4) Save
-  await cfSave(tokenCache);
+  await cfSave({ otp: cleanedOtp, usertoken, expiry: expiryFromToken(usertoken) });
   return usertoken;
 }
 
-// ---------- request helpers ----------
+// ---------- API Helpers ----------
 function baseHeaders(extra = {}) {
   const h = { ...DEFAULT_HEADERS, "ott": "nf", "x-requested-with": "NetmirrorNewTV v1.0" };
   if (usertoken) h["usertoken"] = usertoken;
@@ -166,23 +144,8 @@ async function getTmdbInfo(tmdbId, mediaType) {
   const url = `${TMDB_BASE}/${ep}/${tmdbId}?api_key=${TMDB_API_KEY}&append_to_response=alternative_titles`;
   const d = await fetchJson(url);
   const title = d.title || d.name;
-  const year = d.release_date ? d.release_date.substring(0, 4)
-    : d.first_air_date ? d.first_air_date.substring(0, 4) : "";
-  return {
-    title, year,
-    originalTitle: d.original_title || d.original_name || "",
-    titles: tmdbTitles(d)
-  };
-}
-function tmdbTitles(d) {
-  const list = [d.title || d.name, d.original_title || d.original_name];
-  const alt = d.alternative_titles ? (d.alternative_titles.titles || d.alternative_titles.results || []) : [];
-  alt.forEach(a => {
-    if (a && a.title && /^(IN|US|GB)$/.test(a.iso_3166_1 || "") && list.length < 12) list.push(a.title);
-  });
-  const out = [];
-  list.forEach(t => { if (t && out.indexOf(t) < 0) out.push(t); });
-  return out;
+  const year = d.release_date ? d.release_date.substring(0, 4) : (d.first_air_date ? d.first_air_date.substring(0, 4) : "");
+  return { title, year, originalTitle: d.original_title || d.original_name || "", titles: tmdbTitles(d) };
 }
 
 async function addSeasonInfo(info, tmdbId, season) {
@@ -199,16 +162,45 @@ async function addSeasonInfo(info, tmdbId, season) {
       if (t && info.seasonTitles.indexOf(t) < 0) info.seasonTitles.push(t);
       if (t && info.titles.indexOf(t) < 0) info.titles.push(t);
     });
-    log("TMDB season " + season + ": \"" + name + "\" (" + info.seasonYear + ")");
   } catch (e) {}
 }
 
-// ---------- Site endpoints ----------
+function tmdbTitles(d) {
+  const list = [d.title || d.name, d.original_title || d.original_name];
+  const alt = d.alternative_titles ? (d.alternative_titles.titles || d.alternative_titles.results || []) : [];
+  alt.forEach(a => {
+    if (a && a.title && /^(IN|US|GB)$/.test(a.iso_3166_1 || "") && list.length < 12) list.push(a.title);
+  });
+  const out = [];
+  list.forEach(t => { if (t && out.indexOf(t) < 0) out.push(t); });
+  return out;
+}
+
+// ---------- TV Site Endpoints ----------
 async function search(query) {
   const url = `${BASE_URL}/search.php?s=${encodeURIComponent(query)}`;
   const d = await fetchJson(url);
   if (d.status !== "y") throw new Error("Search failed: " + (d.error || "unknown"));
   return d.searchResult || [];
+}
+
+async function searchWithFallback(originalTitle, year) {
+  let results = await search(originalTitle).catch(() => []);
+  if (results.length > 0) {
+    if (year) {
+      const filtered = results.filter(item => item.y === year);
+      if (filtered.length > 0) return filtered;
+    }
+    return results;
+  }
+  const normalized = normalizeTitleForSearch(originalTitle);
+  results = await search(normalized).catch(() => []);
+  if (results.length === 0) return [];
+  if (year) {
+    const filtered = results.filter(item => item.y === year);
+    if (filtered.length > 0) return filtered;
+  }
+  return results;
 }
 
 async function getPost(id) {
@@ -241,7 +233,7 @@ async function getPlayer(id) {
   return d;
 }
 
-// ---------- Smart selection ----------
+// ---------- Smart Selection ----------
 const SEL_TAG_RE = /^(hindi|english|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|gujarati|urdu|dubbed|dual audio|multi audio|\d{4}|season\s*\d+|s\d+|part\s*\d+)\b/i;
 const SEL_STOP = { the: 1, a: 1, an: 1, and: 1, mtv: 1, netflix: 1, bbc: 1, hbo: 1, amazon: 1 };
 
@@ -250,18 +242,18 @@ function selClean(t) {
   let prev;
   do {
     prev = t;
-    t = t.replace(/\s*[\(\[]([^\)\]]*)[\)\]]\s*$/, (m, inner) =>
-      SEL_TAG_RE.test(inner.trim()) ? "" : m
-    );
+    t = t.replace(/\s*[\(\[]([^\)\]]*)[\)\]]\s*$/, (m, inner) => SEL_TAG_RE.test(inner.trim()) ? "" : m);
   } while (t !== prev);
   return t.replace(/[\s:\-]+season\s*\d+\s*$/i, "");
 }
+
 function selTokens(s) {
   s = String(s || "").toLowerCase();
   if (s.normalize) s = s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
   s = s.replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
   return s ? s.split(" ").filter(w => !SEL_STOP[w]) : [];
 }
+
 function selTitleScore(candTitle, wants) {
   const a = selTokens(selClean(candTitle));
   if (!a.length) return 0;
@@ -279,6 +271,7 @@ function selTitleScore(candTitle, wants) {
   }
   return best;
 }
+
 function selYearBonus(itemYear, year, isMovie) {
   const a = parseInt(itemYear, 10), b = parseInt(year, 10);
   if (!a || !b) return 0;
@@ -299,31 +292,25 @@ async function selectBest(results, info, isMovieType, season) {
     let post;
     try { post = await getPost(x.it.id); } catch (e) { return null; }
     const isM = post.type === "m" || (!post.type && !(post.season && post.season.length));
-    if (isM !== isMovieType) {
-      log("  skip \"" + x.it.t + "\" (wrong type)");
-      return null;
-    }
+    if (isM !== isMovieType) return null;
+    
     const ts = Math.max(x.s, selTitleScore(post.title || "", wants));
     const iy = post.year || x.it.y;
     const wantYear = (!isMovieType && info.seasonYear) ? info.seasonYear : info.year;
     let score = ts + selYearBonus(iy, wantYear, isMovieType) + Math.round(langPriority(x.it.t) / 10);
-
+    
     if (!isMovieType) {
       const has = (post.season || []).some(s => {
         const n = parseInt(String(s.s).replace(/^season\s*/i, ""), 10);
         return n === season;
       });
-      if (!has) {
-        log("  skip \"" + x.it.t + "\" (no season " + season + ")");
-        return null;
-      }
+      if (!has) return null;
       score += 25;
     }
-
+    
     const iyn = parseInt(iy, 10);
     const yearHit = !!iyn && (iyn === parseInt(info.year, 10) || iyn === parseInt(info.seasonYear, 10));
     const accepted = ts >= 70 || (ts >= 45 && yearHit);
-    log("  candidate \"" + x.it.t + "\" title=" + ts + " year=" + iy + " score=" + score + (accepted ? "" : " (rejected)"));
     return accepted ? { item: x.it, post, score } : null;
   }));
 
@@ -338,11 +325,11 @@ async function pickMatch(results, info, isMovieType, season) {
   const tried = {};
   tried[selTokens(info.title).join(" ")] = 1;
   const extra = (info.seasonTitles || []).concat([info.originalTitle]).concat((info.titles || []).slice(2, 4));
+  
   for (const q of extra) {
     const key = selTokens(q).join(" ");
     if (!q || !key || tried[key]) continue;
     tried[key] = 1;
-    log("No match yet, searching: \"" + q + "\"");
     let r2 = [];
     try { r2 = await search(q); } catch (e) {}
     pick = await selectBest(r2, info, isMovieType, season);
@@ -351,7 +338,7 @@ async function pickMatch(results, info, isMovieType, season) {
   throw new Error("No matching " + (isMovieType ? "movie" : "series") + " for \"" + info.title + "\"");
 }
 
-// ---------- HLS master ----------
+// ---------- HLS Master Playlist Parser ----------
 function parseAttrs(s) {
   const out = {};
   const re = /([A-Z0-9\-]+)=("[^"]*"|[^,]*)/g;
@@ -366,16 +353,13 @@ function parseAttrs(s) {
 
 async function parseMasterPlaylist(masterUrl) {
   const r = await fetch(masterUrl, {
-    headers: {
-      "User-Agent": UA,
-      "Referer": REFERER,
-      "X-Requested-With": "NetmirrorNewTV v1.0"
-    }
+    headers: { "User-Agent": UA, "Referer": REFERER, "X-Requested-With": "NetmirrorNewTV v1.0" }
   });
-  if (!r.ok) throw new Error("master playlist HTTP " + r.status);
+  if (!r.ok) throw new Error("Master playlist HTTP " + r.status);
   const text = await r.text();
 
   const variants = [];
+  const audioTracks = [];
   const subs = [];
   const lines = text.split(/\r?\n/);
 
@@ -386,6 +370,13 @@ async function parseMasterPlaylist(masterUrl) {
       if (attrs.TYPE === "SUBTITLES") {
         subs.push({
           name: attrs.NAME || attrs.LANGUAGE || "sub",
+          language: attrs.LANGUAGE || "",
+          default: attrs.DEFAULT === "YES",
+          uri: attrs.URI || ""
+        });
+      } else if (attrs.TYPE === "AUDIO") {
+        audioTracks.push({
+          name: attrs.NAME || attrs.LANGUAGE || "audio",
           language: attrs.LANGUAGE || "",
           default: attrs.DEFAULT === "YES",
           uri: attrs.URI || ""
@@ -406,7 +397,7 @@ async function parseMasterPlaylist(masterUrl) {
       });
     }
   }
-  return { variants, subs, masterUrl };
+  return { variants, audioTracks, subs, masterUrl };
 }
 
 // ---------- Main getStreams ----------
@@ -418,14 +409,7 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   if (!isMovieType) await addSeasonInfo(info, tmdbId, season);
   log(`TMDB: "${info.title}" (${info.year}) [${isMovieType ? "Movie" : "Series"}]`);
 
-  let results = await search(info.title).catch(() => []);
-  if (!results.length) {
-    const norm = normalizeTitleForSearch(info.title);
-    log(`No results, trying normalized: "${norm}"`);
-    results = await search(norm).catch(() => []);
-  }
-  log("Search results: " + results.length);
-
+  const results = await searchWithFallback(info.title, info.year).catch(() => []);
   const pick = await pickMatch(results, info, isMovieType, season);
   const { item, post } = pick;
   log(`Selected: "${item.t}" (${post.year}) type=${post.type}`);
@@ -433,7 +417,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   let contentId;
   if (isMovieType) {
     contentId = post.main_id || item.id;
-    log("Movie id: " + contentId);
   } else {
     const seasons = post.season || [];
     let seasonId = null;
@@ -445,17 +428,13 @@ async function getStreams(tmdbId, mediaType, season, episode) {
 
     let episodes = (post.episodes || []).filter(e => e && e.ep && e.id);
     if (!episodes.length) episodes = await getEpisodes(seasonId);
-    if (!episodes.length) throw new Error("No episodes for season " + season);
-
+    
     const target = episodes.find(e => parseInt(String(e.ep).replace(/^E/i, ""), 10) === episode);
     if (!target) throw new Error("Episode " + episode + " not found");
-    log("Episode: " + target.t + " (id=" + target.id + ")");
     contentId = target.id;
   }
 
   const player = await getPlayer(contentId);
-  log("Video link: " + player.video_link.slice(0, 90) + "...");
-
   const master = await parseMasterPlaylist(player.video_link);
 
   const subtitles = master.subs.map(s => ({
@@ -470,49 +449,64 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     "X-Requested-With": "NetmirrorNewTV v1.0"
   };
 
-  if (!master.variants.length) {
-    return [{
-      name: "Netflix",
-      title: "Auto",
-      quality: "Auto",
-      url: player.video_link,
-      headers: streamHeaders,
-      subtitles
-    }];
+  const streams = [];
+
+  // Loop through video qualities (1080p, 720p, etc.)
+  for (const v of master.variants) {
+    const label = v.h ? `${v.h}p` : `${Math.round(v.bw / 1000)}kbps`;
+    
+    // If no separate audio tracks exist, fallback to default video stream
+    if (master.audioTracks.length === 0) {
+      streams.push({
+        name: `Netflix [${label}]`,
+        title: `Netflix - ${label}`,
+        quality: label,
+        url: v.url,
+        headers: streamHeaders,
+        subtitles
+      });
+    } else {
+      // Loop through audio tracks (English, Hindi)
+      for (const a of master.audioTracks) {
+        if (!a.uri) continue;
+        const audioUrl = new URL(a.uri, player.video_link).href;
+        
+        // Attach audio track to video stream
+        const finalUrl = `${v.url}${v.url.includes('?') ? '&' : '?'}audio=${encodeURIComponent(audioUrl)}`;
+        
+        let lang = a.name || a.language || "Unknown";
+        if (lang.toLowerCase() === 'eng') lang = 'English';
+        if (lang.toLowerCase() === 'hin') lang = 'Hindi';
+
+        streams.push({
+          name: `Netflix [${label} ${lang}]`,
+          title: `Netflix - ${label} (${lang})`,
+          quality: label,
+          url: finalUrl,
+          headers: streamHeaders,
+          subtitles
+        });
+      }
+    }
   }
 
-  const sorted = master.variants.sort((a, b) => b.bw - a.bw);
-  return sorted.map(v => {
-    const label = v.h ? (v.h + "p") : (Math.round(v.bw / 1000) + "kbps");
-    return {
-      name: "Netflix",
-      title: label,
-      quality: label,
-      url: v.url,
-      headers: streamHeaders,
-      subtitles
-    };
-  });
+  return streams;
 }
 
-// ---------- onSettings (Nuvio UI generator) ----------
+// ---------- Settings Schema ----------
 async function onSettings() {
   return [
-    {
-      type: "header",
-      label: "Netflix TV Configuration"
-    },
+    { type: "header", label: "Netflix TV Configuration" },
     {
       type: "text",
       key: "otp",
       label: "OTP Code",
-      description: "Enter the 6-digit OTP from https://tv.imgcdn.kim/newtv/. Once saved, it's cached per-IP.",
+      description: "Enter the 6-digit OTP from https://tv.imgcdn.kim/newtv/. Cached per-IP.",
       defaultValue: ""
     }
   ];
 }
 
-// ---------- Export exactly like animepahe ----------
 if (typeof module !== "undefined" && module.exports) {
   module.exports = { getStreams, onSettings };
 } else {
