@@ -369,11 +369,26 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     }
     if (!seasonId) throw new Error("Season " + season + " not found");
 
-    let episodes = (post.episodes || []).filter(e => e && e.ep && e.id);
-    if (!episodes.length) episodes = await getEpisodes(seasonId);
-    
-    const target = episodes.find(e => parseInt(String(e.ep).replace(/^E/i, ""), 10) === episode);
-    if (!target) throw new Error("Episode " + episode + " not found");
+    // 1. Force fetching episodes from the API for this specific season
+    let episodes = await getEpisodes(seasonId);
+    if (!episodes.length) throw new Error("No episodes for season " + season);
+
+    // 2. Force filter to ONLY this season's episodes using the info tag (e.g. "S1")
+    const seasonEpisodes = episodes.filter(ep => {
+      if (!ep.info || !ep.info[1]) return true; 
+      const epSeasonNum = parseInt(String(ep.info[1]).replace(/^S/i, ""), 10);
+      return epSeasonNum === season;
+    });
+
+    // 3. Find the exact episode
+    let target = null;
+    for (const ep of seasonEpisodes) {
+      const epNum = parseInt(String(ep.ep).replace(/^E/i, ""), 10);
+      if (epNum === episode) { target = ep; break; }
+    }
+
+    if (!target) throw new Error("Episode " + episode + " not found in Season " + season);
+    log("Found: " + target.t + " (ID: " + target.id + ")");
     contentId = target.id;
   }
 
@@ -399,6 +414,9 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   };
 
   const streams = [];
+  
+  // Append cache buster so Nuvio doesn't reuse the last episode's cache
+  const cacheBuster = `?t=${Date.now()}`;
 
   for (const v of master.variants) {
     const label = v.h ? `${v.h}p` : `${Math.round(v.bw / 1000)}kbps`;
@@ -406,7 +424,7 @@ async function getStreams(tmdbId, mediaType, season, episode) {
       name: `Prime Video [${label}]`,
       title: `Prime Video - ${label}`,
       quality: label,
-      url: player.video_link, 
+      url: player.video_link + cacheBuster, 
       headers: streamHeaders,
       subtitles
     });
@@ -417,7 +435,7 @@ async function getStreams(tmdbId, mediaType, season, episode) {
       name: "Prime Video [Auto]",
       title: "Prime Video - Auto",
       quality: "Auto",
-      url: player.video_link,
+      url: player.video_link + cacheBuster,
       headers: streamHeaders,
       subtitles
     });
