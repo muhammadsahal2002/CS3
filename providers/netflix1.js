@@ -31,28 +31,18 @@ let otpValue = null;
 let tokenFetchedAt = 0;
 const TOKEN_TTL_MS = 30 * 60 * 1000;
 
-// ---------- settings (this is how Nuvio injects settings for hasSettings:true) ----------
-// Nuvio reads `module.exports.settings` and calls getStreams(tmdbId, mediaType, season, episode, settings)
-// Some builds also expose them via globalThis.settings — we check both.
-let injectedSettings = null;
-
-function getSetting(key) {
-  try {
-    if (injectedSettings && injectedSettings[key] != null) return injectedSettings[key];
-    if (globalThis.settings && globalThis.settings[key] != null) return globalThis.settings[key];
-    if (globalThis.__PLUGIN_SETTINGS__ && globalThis.__PLUGIN_SETTINGS__[key] != null)
-      return globalThis.__PLUGIN_SETTINGS__[key];
-    if (typeof module !== "undefined" && module.settings && module.settings[key] != null)
-      return module.settings[key];
-    if (typeof process !== "undefined" && process.env &&
-        process.env["NETFLIX_NF_" + key.toUpperCase()] != null)
-      return process.env["NETFLIX_NF_" + key.toUpperCase()];
-  } catch (e) {}
-  return null;
-}
-
 function log(m) { console.log("[NetflixTV] " + m); }
 function now() { return Date.now(); }
+
+// ---------- Settings getter (reads from Nuvio's SCRAPER_SETTINGS) ----------
+function getSetting(key, defaultVal) {
+  try {
+    const settings = globalThis.SCRAPER_SETTINGS || {};
+    return settings[key] != null ? settings[key] : defaultVal;
+  } catch (e) {
+    return defaultVal;
+  }
+}
 
 // ---------- Title/language helpers ----------
 function langPriority(title) {
@@ -119,45 +109,39 @@ function expiryFromToken(tok) {
   return now() + 6 * 3600 * 1000;
 }
 
-// Main token resolver: cached -> CF -> OTP from settings -> exchange
 async function ensureToken() {
   if (usertoken && (now() - tokenFetchedAt) < TOKEN_TTL_MS) return usertoken;
 
-  // 1) CF (per-IP persistent)
+  // 1) Try CF
   const cf = await cfLoad();
-  const rawSetting = getSetting("otp");
-  const settingOtp = rawSetting != null ? String(rawSetting).trim() : null;
+  const settingOtp = getSetting("otp", "");
+  const cleanedOtp = settingOtp ? String(settingOtp).trim() : null;
 
-  // If CF record exists AND the OTP the user currently has configured matches (or user has none),
-  // reuse the CF token — this avoids re-OTP on every call.
-  if (cf && cf.usertoken && (!settingOtp || !cf.otp || settingOtp === String(cf.otp))) {
+  if (cf && cf.usertoken && (!cleanedOtp || !cf.otp || cleanedOtp === String(cf.otp))) {
     usertoken = cf.usertoken;
-    otpValue = cf.otp || settingOtp || null;
+    otpValue = cf.otp || cleanedOtp || null;
     tokenFetchedAt = now();
     tokenCache = cf;
     return usertoken;
   }
 
-  // 2) Need OTP from the user's setting
-  if (!settingOtp) {
-    throw new Error(
-      "Netflix TV: OTP setting is empty. Open this provider's settings in Nuvio " +
-      "and enter the 6-digit code from the TV site."
-    );
+  // 2) Need OTP from settings
+  if (!cleanedOtp) {
+    throw new Error("Netflix TV: OTP is empty. Go to settings and enter the 6-digit code.");
   }
-  if (!/^\d{4,8}$/.test(settingOtp)) {
-    throw new Error("Netflix TV: OTP must be numeric, got '" + settingOtp + "'");
+  if (!/^\d{4,8}$/.test(cleanedOtp)) {
+    throw new Error("Netflix TV: OTP must be numeric, got '" + cleanedOtp + "'");
   }
 
-  // 3) Exchange OTP -> usertoken
-  log("Exchanging OTP " + settingOtp + " for usertoken...");
-  const j = await exchangeOtp(settingOtp);
+  // 3) Exchange
+  log("Exchanging OTP " + cleanedOtp + " for usertoken...");
+  const j = await exchangeOtp(cleanedOtp);
   usertoken = j.usertoken;
-  otpValue = settingOtp;
+  otpValue = cleanedOtp;
   tokenFetchedAt = now();
-  tokenCache = { otp: settingOtp, usertoken, expiry: expiryFromToken(usertoken) };
+  tokenCache = { otp: cleanedOtp, usertoken, expiry: expiryFromToken(usertoken) };
 
-  // 4) Persist per-IP
+  // 4) Save
   await cfSave(tokenCache);
   return usertoken;
 }
@@ -426,15 +410,7 @@ async function parseMasterPlaylist(masterUrl) {
 }
 
 // ---------- Main getStreams ----------
-async function getStreams(tmdbId, mediaType, season, episode, settings) {
-  // Capture settings injected by Nuvio (most builds pass them as 5th arg).
-  if (settings && typeof settings === "object") injectedSettings = settings;
-  else if (season && typeof season === "object" && !Array.isArray(season) && episode == null) {
-    // Some builds pass settings as 3rd arg when mediaType is movie.
-    injectedSettings = season;
-    season = null;
-  }
-
+async function getStreams(tmdbId, mediaType, season, episode) {
   await ensureToken();
 
   const info = await getTmdbInfo(tmdbId, mediaType);
@@ -519,21 +495,27 @@ async function getStreams(tmdbId, mediaType, season, episode, settings) {
   });
 }
 
-// ---------- Settings schema (Nuvio reads this for hasSettings:true) ----------
-module.exports = {
-  getStreams,
-  settings: [
+// ---------- onSettings (Nuvio UI generator) ----------
+async function onSettings() {
+  return [
     {
+      type: "header",
+      label: "Netflix TV Configuration"
+    },
+    {
+      type: "text",
       key: "otp",
       label: "OTP Code",
-      type: "string",
-      placeholder: "6-digit code from the TV site",
-      description:
-        "Open https://tv.imgcdn.kim/newtv/ on any browser to get the 6-digit OTP. " +
-        "Once entered, the token is cached per-IP and reused until it expires (~12h).",
-      required: true,
-      secret: false,
-      default: ""
+      description: "Enter the 6-digit OTP from https://tv.imgcdn.kim/newtv/. Once saved, it's cached per-IP.",
+      defaultValue: ""
     }
-  ]
-};
+  ];
+}
+
+// ---------- Export exactly like animepahe ----------
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { getStreams, onSettings };
+} else {
+  global.getStreams = getStreams;
+  global.onSettings = onSettings;
+}
