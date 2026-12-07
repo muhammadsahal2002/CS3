@@ -246,6 +246,7 @@ async function selectBest(results, info, isMovieType, season) {
     let score = ts + selYearBonus(iy, wantYear, isMovieType) + Math.round(langPriority(x.it.t) / 10);
     
     if (!isMovieType) {
+      // FIX: Parse "Season 21 (16 EP)" -> 21
       const has = (post.season || []).some(s => {
         const n = parseInt(String(s.s).replace(/^season\s*/i, ""), 10);
         return n === season;
@@ -362,6 +363,7 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     const seasons = post.season || [];
     let seasonId = null;
     for (const s of seasons) {
+      // FIX: Parse "Season 21 (16 EP)" -> 21
       const n = parseInt(String(s.s).replace(/^season\s*/i, ""), 10);
       if (n === season) { seasonId = s.id; break; }
     }
