@@ -186,14 +186,50 @@ async function fetchJson(url, extraHeaders) {
   return r.json();
 }
 
-// ---------- TMDB (identical to the mobile script) ----------
+// ---------- TMDB ----------
+// plain request: the site's usertoken/ott headers must not be sent to TMDB
+async function tmdbJson(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error("TMDB HTTP " + r.status);
+  return r.json();
+}
+
+// title + original title + alternative titles, so shows listed under another name can still be matched
+function tmdbTitles(d) {
+  const list = [d.title || d.name, d.original_title || d.original_name];
+  const alt = d.alternative_titles ? (d.alternative_titles.titles || d.alternative_titles.results || []) : [];
+  alt.forEach(function(a) {
+    if (a && a.title && /^(IN|US|GB)$/.test(a.iso_3166_1 || "") && list.length < 12) list.push(a.title);
+  });
+  const out = [];
+  list.forEach(function(t) { if (t && out.indexOf(t) < 0) out.push(t); });
+  return out;
+}
+
 async function getTmdbInfo(tmdbId, mediaType) {
   const ep = mediaType === "movie" ? "movie" : "tv";
-  const url = TMDB_BASE + "/" + ep + "/" + tmdbId + "?api_key=" + TMDB_API_KEY;
-  const d = await fetchJson(url, {});   // TMDB needs no site headers, but extra ones are harmless
+  const url = TMDB_BASE + "/" + ep + "/" + tmdbId + "?api_key=" + TMDB_API_KEY + "&append_to_response=alternative_titles";
+  const d = await tmdbJson(url);
   const title = d.title || d.name;
   const year = d.release_date ? d.release_date.substring(0, 4) : (d.first_air_date ? d.first_air_date.substring(0, 4) : "");
-  return { title: title, year: year };
+  return { title: title, year: year, originalTitle: d.original_title || d.original_name || "", titles: tmdbTitles(d), seasonTitles: [], seasonYear: "" };
+}
+
+// TMDB season name + air year (the site often lists a season under its own name, e.g. "Roadies Rebirth")
+async function addSeasonInfo(info, tmdbId, season) {
+  info.seasonTitles = [];
+  try {
+    const d = await tmdbJson(TMDB_BASE + "/tv/" + tmdbId + "/season/" + season + "?api_key=" + TMDB_API_KEY);
+    const name = String(d.name || "").trim();
+    info.seasonYear = d.air_date ? String(d.air_date).substring(0, 4) : "";
+    if (!name || /^season\s*\d+$/i.test(name)) return;
+    const bare = name.replace(/^season\s*\d+\s*[:\-]?\s*/i, "").trim() || name;
+    [info.title + " " + bare, bare, name].forEach(function(t) {
+      if (t && info.seasonTitles.indexOf(t) < 0) info.seasonTitles.push(t);
+      if (t && info.titles.indexOf(t) < 0) info.titles.push(t);
+    });
+    log("TMDB season " + season + ": \"" + name + "\" (" + info.seasonYear + ")");
+  } catch (e) {}
 }
 
 // ---------- Net52/TV API (same shape as the mobile script's Net52 API, new endpoints) ----------
@@ -241,6 +277,108 @@ async function getPost(id) {
 // post.php's season.s is "Season 1 (13 EP)"; parseInt stops at the first non-digit, so "1" comes out clean
 function seasonNumber(s) {
   return parseInt(String(s || "").replace(/^season\s*/i, ""), 10);
+}
+
+// ---------- Smart selection: title + type (movie/series) + year + season ----------
+const SEL_TAG_RE = /^(hindi|english|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|gujarati|urdu|dubbed|dual audio|multi audio|\d{4}|season\s*\d+|s\d+|part\s*\d+)\b/i;
+const SEL_STOP = { the: 1, a: 1, an: 1, and: 1, mtv: 1, netflix: 1, bbc: 1, hbo: 1, amazon: 1 };
+
+function selClean(t) {
+  t = String(t || "");
+  let prev;
+  do {
+    prev = t;
+    t = t.replace(/\s*[\(\[]([^\)\]]*)[\)\]]\s*$/, function(m, inner) { return SEL_TAG_RE.test(inner.trim()) ? "" : m; });
+  } while (t !== prev);
+  return t.replace(/[\s:\-]+season\s*\d+\s*$/i, "");
+}
+function selTokens(s) {
+  s = String(s || "").toLowerCase();
+  if (s.normalize) s = s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+  s = s.replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
+  return s ? s.split(" ").filter(function(w) { return !SEL_STOP[w]; }) : [];
+}
+function selTitleScore(candTitle, wants) {
+  const a = selTokens(selClean(candTitle));
+  if (!a.length) return 0;
+  let best = 0;
+  for (let i = 0; i < wants.length; i++) {
+    const b = selTokens(wants[i]);
+    if (!b.length) continue;
+    if (a.join(" ") === b.join(" ")) return 100;
+    const inB = {}, seen = {};
+    let inter = 0;
+    b.forEach(function(x) { inB[x] = 1; });
+    a.forEach(function(x) { if (inB[x] && !seen[x]) { inter++; seen[x] = 1; } });
+    const s = Math.round(100 * inter / (a.length + b.length - inter));
+    if (s > best) best = s;
+  }
+  return best;
+}
+function selYearBonus(itemYear, year, isMovie) {
+  const a = parseInt(itemYear, 10), b = parseInt(year, 10);
+  if (!a || !b) return 0;
+  if (a === b) return 40;
+  if (isMovie) return Math.abs(a - b) === 1 ? 15 : -30;
+  return -5;
+}
+
+async function selectBest(results, info, isMovieType, season) {
+  if (!results || !results.length) return null;
+  const wants = info.titles || [info.title];
+  const pre = results.map(function(it) { return { it: it, s: selTitleScore(it.t, wants) }; });
+  pre.sort(function(x, y) { return y.s - x.s; });
+  let top = pre.filter(function(x) { return x.s >= 40; }).slice(0, 8);
+  if (!top.length) top = pre.slice(0, 4);
+
+  const scored = await Promise.all(top.map(async function(x) {
+    let post;
+    try { post = await getPost(x.it.id); } catch (e) { return null; }
+    const isM = post.type === "m" || (!post.type && !(post.season && post.season.length));
+    if (isM !== isMovieType) {
+      log("  skip \"" + x.it.t + "\" (wrong type: " + (isM ? "movie" : "series") + ")");
+      return null;
+    }
+    const ts = Math.max(x.s, selTitleScore(post.title || "", wants));
+    const iy = post.year || x.it.y;
+    const wantYear = (!isMovieType && info.seasonYear) ? info.seasonYear : info.year;
+    let score = ts + selYearBonus(iy, wantYear, isMovieType) + Math.round(langPriority(x.it.t) / 10);
+    if (!isMovieType) {
+      const has = (post.season || []).some(function(s) { return seasonNumber(s.s) === season; });
+      if (!has) {
+        log("  skip \"" + x.it.t + "\" (no season " + season + "; site has seasons: " + (post.season || []).map(function(s) { return seasonNumber(s.s); }).join(",") + ")");
+        return null;
+      }
+      score += 25;
+    }
+    const iyn = parseInt(iy, 10);
+    const yearHit = !!iyn && (iyn === parseInt(info.year, 10) || iyn === parseInt(info.seasonYear, 10));
+    const accepted = ts >= 70 || (ts >= 45 && yearHit);
+    log("  candidate \"" + x.it.t + "\" title=" + ts + " year=" + iy + " score=" + score + (accepted ? "" : " (rejected)"));
+    return accepted ? { item: x.it, post: post, score: score } : null;
+  }));
+  const ok = scored.filter(Boolean).sort(function(a, b) { return b.score - a.score; });
+  return ok.length ? ok[0] : null;
+}
+
+async function pickMatch(results, info, isMovieType, season) {
+  let pick = await selectBest(results, info, isMovieType, season);
+  if (pick) return pick;
+  const tried = {};
+  tried[selTokens(info.title).join(" ")] = 1;
+  const extra = (info.seasonTitles || []).concat([info.originalTitle]).concat((info.titles || []).slice(2, 4));
+  for (let i = 0; i < extra.length; i++) {
+    const q = extra[i];
+    const key = selTokens(q).join(" ");
+    if (!q || !key || tried[key]) continue;
+    tried[key] = 1;
+    log("No match yet, searching: \"" + q + "\"");
+    let r2 = [];
+    try { r2 = await search(q); } catch (e) {}
+    pick = await selectBest(r2, info, isMovieType, season);
+    if (pick) return pick;
+  }
+  throw new Error("No matching " + (isMovieType ? "movie" : "series") + " for \"" + info.title + "\" (" + info.year + ")");
 }
 
 async function getEpisodes(seasonId, seriesId) {
@@ -307,54 +445,21 @@ async function getStreams(tmdbId, mediaType, season, episode) {
 
   const info = await getTmdbInfo(tmdbId, mediaType);
   const isMovieType = mediaType === "movie";
+  if (!isMovieType) await addSeasonInfo(info, tmdbId, season);
   log("TMDB: \"" + info.title + "\" (" + info.year + ") [" + (isMovieType ? "Movie" : "Series") + "]");
 
-  const results = await searchWithFallback(info.title, info.year);
-  if (!results.length) throw new Error("No results found for \"" + info.title + "\"");
+  const results = await searchWithFallback(info.title, info.year).catch(function() { return []; });
+  log("Search results: " + results.length);
+  results.slice(0, 10).forEach(function(item) { log("  \"" + item.t + "\" (year: " + (item.y || "unknown") + ") id=" + item.id); });
 
-  log("All search results:");
-  results.forEach(function(item) { log("  \"" + item.t + "\" (year: " + (item.y || "unknown") + ") id=" + item.id); });
-
-  // ---- year filtering: strict for movies, flexible for series (identical to the mobile script) ----
-  let candidates = [];
-  if (isMovieType && info.year) {
-    const existingYearMatches = results.filter(function(item) { return item.y === info.year; });
-    if (existingYearMatches.length > 0) {
-      candidates = existingYearMatches;
-      log("Found " + candidates.length + " movie results with year " + info.year);
-    } else {
-      log("Checking post.php for the year on " + results.length + " movie candidates...");
-      for (const item of results) {
-        try {
-          const post = await getPost(item.id);
-          const itemYear = post.year || "";
-          log("  \"" + item.t + "\" -> year: \"" + itemYear + "\"");
-          if (itemYear === info.year) candidates.push(Object.assign({}, item, { y: itemYear, post: post }));
-        } catch (e) { log("  Failed to get year for \"" + item.t + "\": " + e.message); }
-      }
-      if (candidates.length === 0) throw new Error("No movies found with year " + info.year);
-    }
-  } else {
-    log("Series mode: year matching is flexible");
-    candidates = results;
-    if (info.year) {
-      const yearMatches = results.filter(function(item) { return item.y === info.year; });
-      if (yearMatches.length > 0) {
-        log("Found " + yearMatches.length + " results with year " + info.year + " (preferred)");
-        candidates = yearMatches.concat(results.filter(function(item) { return item.y !== info.year; }));
-      } else log("No results with year " + info.year + ", using all results");
-    }
-  }
-
-  let selected = pickBestResult(candidates, info.year);
-  if (!selected) { selected = candidates[0]; log("No language pick, using first: \"" + selected.t + "\""); }
-  else log("Selected: \"" + selected.t + "\" (" + (selected.y || "") + ")");
-
-  const post = selected.post || await getPost(selected.id);
-  log("Type: " + post.type + ", title: " + post.title);
+  // title + type + year + season matching (replaces the old language-only pick)
+  const pick = await pickMatch(results, info, isMovieType, season);
+  const selected = pick.item;
+  const post = pick.post;
+  log("Selected: \"" + selected.t + "\" (" + (post.year || selected.y || "") + ") type=" + post.type);
 
   let contentId;
-  const isMovie = post.type === "m" || mediaType === "movie";
+  const isMovie = isMovieType;
 
   if (isMovie) {
     contentId = post.main_id || selected.id;
