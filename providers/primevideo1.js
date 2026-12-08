@@ -470,39 +470,32 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   const sep = player.video_link.indexOf("?") >= 0 ? "&" : "?";
   const masterUrl = player.video_link + sep + "t=" + Date.now();
 
-  // Generate a separate stream for each quality (1080p, 720p, etc.)
-const streams = [];
-
-for (const v of master.variants) {
-  const qualityLabel = v.h ? `${v.h}p` : `${Math.round(v.bw / 1000)}kbps`;
-  
-  // Append cache buster to the specific quality URL so Nuvio doesn't cache the old episode
-  const sep = v.url.indexOf("?") >= 0 ? "&" : "?";
-  const finalUrl = v.url + sep + "t=" + Date.now();
-
-  streams.push({
+    // the master always plays: it carries every quality AND the separate audio-language tracks
+  const streams = [{
     name: "Prime Video",
-    title: `${qualityLabel}`,
-    quality: qualityLabel,
-    url: finalUrl,
-    headers: streamHeaders,
-    subtitles: master.subs
-  });
-}
-
-// Fallback: If no variants were found in the M3U8, just return the Master URL
-if (streams.length === 0) {
-  streams.push({
-    name: "Prime Video",
-    title: "Auto",
-    quality: "Auto",
+    title: label + " | Auto" + audioNote,
     url: masterUrl,
+    quality: "Auto",
     headers: streamHeaders,
     subtitles: master.subs
-  });
-}
+  }];
 
-return streams;
+  // a single quality is only offered when its playlist has its own audio (otherwise it would play silent)
+  master.variants
+    .filter(function(v) { return !v.hasAudioGroup && v.h; })
+    .sort(function(a, b) { return b.h - a.h; })
+    .forEach(function(v) {
+      streams.push({
+        name: "Prime Video [" + v.h + "p]",
+        title: label + " | " + v.h + "p",
+        url: v.url,
+        quality: v.h + "p",
+        headers: streamHeaders,
+        subtitles: master.subs
+      });
+    });
+
+  return streams;
 }
 
 if (typeof module !== "undefined" && module.exports) {
