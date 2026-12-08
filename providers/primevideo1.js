@@ -471,19 +471,38 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   const masterUrl = player.video_link + sep + "t=" + Date.now();
 
   const streams = [];
-const cacheBuster = `?t=${Date.now()}`;
 
-for (const v of master.variants) {
-  const label = v.h ? `${v.h}p` : `${Math.round(v.bw / 1000)}kbps`;
+// Correctly append cache buster (handles if URL already has a '?')
+const sep = player.video_link.indexOf("?") >= 0 ? "&" : "?";
+const masterUrl = player.video_link + sep + "t=" + Date.now();
+
+if (master.variants && master.variants.length > 0) {
+  for (const v of master.variants) {
+    const label = v.h ? `${v.h}p` : `${Math.round(v.bw / 1000)}kbps`;
+    streams.push({
+      name: `Prime Video [${label}]`,
+      title: `Prime Video - ${label}`,
+      quality: label,
+      url: masterUrl, // Using the correctly formatted URL
+      headers: streamHeaders,
+      subtitles
+    });
+  }
+}
+
+// Fallback if parsing failed or no variants found
+if (streams.length === 0) {
   streams.push({
-    name: `Prime Video [${label}]`,
-    title: `Prime Video - ${label}`,
-    quality: label,
-    url: player.video_link + cacheBuster, // Master URL
+    name: "Prime Video [Auto]",
+    title: "Prime Video - Auto",
+    quality: "Auto",
+    url: masterUrl,
     headers: streamHeaders,
     subtitles
   });
+}
 
+return streams;
 }
 
 if (typeof module !== "undefined" && module.exports) {
