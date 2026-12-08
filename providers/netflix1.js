@@ -233,31 +233,37 @@ async function search(query) {
   return d.searchResult || [];
 }
 
-async function searchWithFallback(originalTitle, year) {
-  let results = await search(originalTitle).catch(function() { return []; });
-  if (results.length > 0) {
-    log("Found " + results.length + " results with title: \"" + originalTitle + "\"");
-    if (year) {
-      const filtered = results.filter(function(item) { return item.y === year; });
-      if (filtered.length > 0) { log("Filtered to " + filtered.length + " results with year " + year); return filtered; }
-    }
-    return results;
-  }
-  const normalized = normalizeTitleForSearch(originalTitle);
-  log("No results, trying normalized: \"" + normalized + "\"");
-  results = await search(normalized).catch(function() { return []; });
-  if (results.length === 0) return [];
-  if (year) {
-    const filtered = results.filter(function(item) { return item.y === year; });
-    if (filtered.length > 0) { log("Filtered to " + filtered.length + " results with year " + year); return filtered; }
-  }
-  return results;
+// The TV search looks for the typed text inside a title, and results carry no year.
+// "MTV Roadies" finds nothing while "Roadies" finds "Roadies Rebirth", so several forms are tried.
+function searchQueries(info) {
+  const out = [], seen = {};
+  const add = function(q) {
+    q = String(q || "").trim();
+    const k = q.toLowerCase();
+    if (q && !seen[k]) { seen[k] = 1; out.push(q); }
+  };
+  add(info.title);
+  add(normalizeTitleForSearch(info.title));
+  const toks = selTokens(info.title);           // network words such as "mtv" are dropped
+  add(toks.join(" "));
+  (info.seasonTitles || []).forEach(add);
+  add(info.originalTitle);
+  (info.titles || []).slice(2, 4).forEach(add);
+  toks.slice().sort(function(a, b) { return b.length - a.length; }).slice(0, 2).forEach(function(w) { if (w.length >= 4) add(w); });
+  return out;
 }
 
-async function getPost(id) {
-  const d = await fetchJson(baseUrl() + "/post.php?id=" + id, { "lastep": "" });
-  if (d.status !== "ok" && d.status !== "y") throw new Error("Post failed: " + (d.error || d.status));
-  return d;
+const POST_CACHE = {};
+function getPost(id) {
+  if (!POST_CACHE[id]) {
+    POST_CACHE[id] = (async function() {
+      const d = await fetchJson(baseUrl() + "/post.php?id=" + id, { "lastep": "" });
+      if (d.status !== "ok" && d.status !== "y") throw new Error("Post failed: " + (d.error || d.status));
+      return d;
+    })();
+    POST_CACHE[id].catch(function() { delete POST_CACHE[id]; });
+  }
+  return POST_CACHE[id];
 }
 
 // post.php's season.s is "Season 21 (16 EP)"; the number is what follows "Season"
@@ -265,20 +271,54 @@ function seasonNumber(s) {
   return parseInt(String(s || "").replace(/^season\s*/i, ""), 10);
 }
 
-async function getEpisodes(seasonId) {
-  let out = [];
-  let page = 1;
-  let hasNext = true;
-  while (hasNext) {
-    let url = baseUrl() + "/episodes.php?id=" + seasonId;
-    if (page > 1) url += "&page=" + page;
-    const d = await fetchJson(url);
-    if (!d.episodes) break;
-    out = out.concat(d.episodes);
-    if (d.nextPageShow === 1 && d.nextPage) page = d.nextPage;
-    else hasNext = false;
+// episodes.php?id=<season id>[&page=N]  ->  { episodes, nextPageShow, nextPage }
+async function getEpisodePage(seasonId, page) {
+  let url = baseUrl() + "/episodes.php?id=" + seasonId;
+  if (page > 1) url += "&page=" + page;
+  return fetchJson(url);
+}
+
+// episode number as the TV site writes it: ep "3", or info ["E3","S21","97m"]
+function episodeNumber(ep) {
+  const n = parseInt(String(ep.ep).replace(/^E/i, ""), 10);
+  if (!isNaN(n)) return n;
+  const e = (ep.info || []).filter(function(x) { return /^E\d+$/i.test(x); })[0];
+  return e ? parseInt(e.slice(1), 10) : NaN;
+}
+function episodeSeason(ep) {
+  const s = (ep.info || []).filter(function(x) { return /^S\d+$/i.test(x); })[0];
+  return s ? parseInt(s.slice(1), 10) : null;
+}
+
+// post.php already carries the first page of the SELECTED season (post.episodes, post.nextPage), so that
+// season costs no extra request; any other season (or later pages) comes from episodes.php
+async function findEpisode(post, season, episode) {
+  const seasonList = post.season || [];
+  const sObj = seasonList.filter(function(s) { return seasonNumber(s.s) === season; })[0];
+  if (!sObj) throw new Error("Season " + season + " not found");
+  log("Season ID: " + sObj.id + (sObj.selected ? " (selected, episodes included in post.php)" : ""));
+
+  const match = function(list) { return list.filter(function(ep) { return episodeNumber(ep) === episode; })[0] || null; };
+  const rightSeason = function(ep) { const sn = episodeSeason(ep); return sn === null || sn === season; };
+
+  let page = 1, seen = 0;
+  if (sObj.selected && Array.isArray(post.episodes) && post.episodes.length) {
+    const first = post.episodes.filter(rightSeason);
+    seen = first.length;
+    const hit = match(first);
+    if (hit) return hit;
+    if (post.nextPageShow === 1 && post.nextPage) page = post.nextPage; else page = 0;
   }
-  return out;
+  while (page > 0) {
+    const d = await getEpisodePage(sObj.id, page);
+    const list = (d.episodes || []).filter(rightSeason);
+    seen += list.length;
+    const hit = match(list);
+    if (hit) return hit;
+    page = (d.nextPageShow === 1 && d.nextPage) ? d.nextPage : 0;
+  }
+  if (!seen) throw new Error("No episodes for season " + season);
+  throw new Error("Episode " + episode + " not found (season " + season + " has " + seen + " episodes)");
 }
 
 async function getPlayer(id) {
@@ -379,24 +419,30 @@ async function selectBest(results, info, isMovieType, season) {
   return ok.length ? ok[0] : null;
 }
 
-async function pickMatch(results, info, isMovieType, season) {
-  let pick = await selectBest(results, info, isMovieType, season);
-  if (pick) return pick;
-  const tried = {};
-  tried[selTokens(info.title).join(" ")] = 1;
-  const extra = (info.seasonTitles || []).concat([info.originalTitle]).concat((info.titles || []).slice(2, 4));
-  for (let i = 0; i < extra.length; i++) {
-    const q = extra[i];
-    const key = selTokens(q).join(" ");
-    if (!q || !key || tried[key]) continue;
-    tried[key] = 1;
-    log("No match yet, searching: \"" + q + "\"");
-    let r2 = [];
-    try { r2 = await search(q); } catch (e) {}
-    pick = await selectBest(r2, info, isMovieType, season);
-    if (pick) return pick;
-  }
-  throw new Error("No matching " + (isMovieType ? "movie" : "series") + " for \"" + info.title + "\" (" + info.year + ")");
+async function findMatch(info, isMovieType, season) {
+  const queries = searchQueries(info);
+  const pool = {};
+  let anyError = false;
+
+  const run = async function() {
+    for (let i = 0; i < queries.length; i++) {
+      let r = [];
+      try { r = await search(queries[i]); } catch (e) { anyError = true; log("search \"" + queries[i] + "\" failed: " + e.message); continue; }
+      log("search \"" + queries[i] + "\" -> " + r.length + " result(s)");
+      r.slice(0, 6).forEach(function(item) { log("  \"" + item.t + "\" id=" + item.id); });
+      const fresh = r.filter(function(item) { return !pool[item.id]; });
+      fresh.forEach(function(item) { pool[item.id] = 1; });
+      if (!fresh.length) continue;
+      const pick = await selectBest(fresh, info, isMovieType, season);
+      if (pick) return pick;
+    }
+    return null;
+  };
+
+  let pick = await run();
+  if (!pick && anyError && await rediscoverDomain()) { Object.keys(pool).forEach(function(k) { delete pool[k]; }); pick = await run(); }
+  if (!pick) throw new Error("No matching " + (isMovieType ? "movie" : "series") + " for \"" + info.title + "\" (" + info.year + ")");
+  return pick;
 }
 
 // =========================================================================
@@ -450,14 +496,7 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   if (!isMovieType) await addSeasonInfo(info, tmdbId, season);
   log("TMDB: \"" + info.title + "\" (" + info.year + ") [" + (isMovieType ? "Movie" : "Series") + "]");
 
-  let results = await searchWithFallback(info.title, info.year);
-  if (!results.length && await rediscoverDomain()) {
-    results = await searchWithFallback(info.title, info.year);
-  }
-  log("Search results: " + results.length);
-  results.slice(0, 10).forEach(function(item) { log("  \"" + item.t + "\" (year: " + (item.y || "unknown") + ") id=" + item.id); });
-
-  const pick = await pickMatch(results, info, isMovieType, season);
+  const pick = await findMatch(info, isMovieType, season);
   const item = pick.item, post = pick.post;
   log("Selected: \"" + item.t + "\" (" + (post.year || item.y || "") + ") type=" + post.type);
 
@@ -466,21 +505,7 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     contentId = post.main_id || item.id;
     log("Movie, using ID: " + contentId);
   } else {
-    const seasonList = post.season || [];
-    let targetSeasonId = null;
-    for (const s of seasonList) { if (seasonNumber(s.s) === season) { targetSeasonId = s.id; break; } }
-    if (!targetSeasonId) throw new Error("Season " + season + " not found");
-    log("Season ID: " + targetSeasonId);
-
-    const episodes = await getEpisodes(targetSeasonId);
-    if (!episodes.length) throw new Error("No episodes for season " + season);
-
-    let targetEp = null;
-    for (const ep of episodes) {
-      const epNum = parseInt(String(ep.ep).replace(/^E/i, ""), 10);
-      if (epNum === episode) { targetEp = ep; break; }
-    }
-    if (!targetEp) throw new Error("Episode " + episode + " not found");
+    const targetEp = await findEpisode(post, season, episode);
     log("Found episode: " + targetEp.t + " (ID: " + targetEp.id + ")");
     contentId = targetEp.id;
   }
