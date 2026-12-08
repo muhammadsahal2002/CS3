@@ -470,17 +470,20 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   const sep = player.video_link.indexOf("?") >= 0 ? "&" : "?";
   const masterUrl = player.video_link + sep + "t=" + Date.now();
 
-  const label = (player.title || info.title) + (player.ep ? " " + player.ep : "") + (player.ep_title ? " - " + player.ep_title : "");
-  const audioNote = master.audio.length ? " | Audio: " + master.audio.join(", ") : "";  // Just pass the Master M3U8 directly. ExoPlayer reads the #EXT-X-MEDIA
-  // tags natively and populates the audio menu automatically.
-  return [{
-    name: "Prime Video",
-    title: label + " | Auto" + audioNote,
-    url: masterUrl,
-    quality: "Auto",
+  const streams = [];
+const cacheBuster = `?t=${Date.now()}`;
+
+for (const v of master.variants) {
+  const label = v.h ? `${v.h}p` : `${Math.round(v.bw / 1000)}kbps`;
+  streams.push({
+    name: `Prime Video [${label}]`,
+    title: `Prime Video - ${label}`,
+    quality: label,
+    url: player.video_link + cacheBuster, // Master URL
     headers: streamHeaders,
-    subtitles: master.subs
-  }];
+    subtitles
+  });
+
 }
 
 if (typeof module !== "undefined" && module.exports) {
