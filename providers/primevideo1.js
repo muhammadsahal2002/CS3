@@ -470,39 +470,17 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   const sep = player.video_link.indexOf("?") >= 0 ? "&" : "?";
   const masterUrl = player.video_link + sep + "t=" + Date.now();
 
-  const streams = [];
-
-// Correctly append cache buster (handles if URL already has a '?')
-const sep = player.video_link.indexOf("?") >= 0 ? "&" : "?";
-const masterUrl = player.video_link + sep + "t=" + Date.now();
-
-if (master.variants && master.variants.length > 0) {
-  for (const v of master.variants) {
-    const label = v.h ? `${v.h}p` : `${Math.round(v.bw / 1000)}kbps`;
-    streams.push({
-      name: `Prime Video [${label}]`,
-      title: `Prime Video - ${label}`,
-      quality: label,
-      url: masterUrl, // Using the correctly formatted URL
-      headers: streamHeaders,
-      subtitles
-    });
-  }
-}
-
-// Fallback if parsing failed or no variants found
-if (streams.length === 0) {
-  streams.push({
-    name: "Prime Video [Auto]",
-    title: "Prime Video - Auto",
-    quality: "Auto",
+  const label = (player.title || info.title) + (player.ep ? " " + player.ep : "") + (player.ep_title ? " - " + player.ep_title : "");
+  const audioNote = master.audio.length ? " | Audio: " + master.audio.join(", ") : "";  // Just pass the Master M3U8 directly. ExoPlayer reads the #EXT-X-MEDIA
+  // tags natively and populates the audio menu automatically.
+  return [{
+    name: "Prime Video",
+    title: label + " | Auto" + audioNote,
     url: masterUrl,
+    quality: "Auto",
     headers: streamHeaders,
-    subtitles
-  });
-}
-
-return streams;
+    subtitles: master.subs
+  }];
 }
 
 if (typeof module !== "undefined" && module.exports) {
