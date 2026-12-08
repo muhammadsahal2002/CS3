@@ -470,8 +470,10 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   const sep = player.video_link.indexOf("?") >= 0 ? "&" : "?";
   const masterUrl = player.video_link + sep + "t=" + Date.now();
 
-    // the master always plays: it carries every quality AND the separate audio-language tracks
-  const streams = [{
+  const label = (player.title || info.title) + (player.ep ? " " + player.ep : "") + (player.ep_title ? " - " + player.ep_title : "");
+  const audioNote = master.audio.length ? " | Audio: " + master.audio.join(", ") : "";  // Just pass the Master M3U8 directly. ExoPlayer reads the #EXT-X-MEDIA
+  // tags natively and populates the audio menu automatically.
+  return [{
     name: "Prime Video",
     title: label + " | Auto" + audioNote,
     url: masterUrl,
@@ -479,23 +481,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     headers: streamHeaders,
     subtitles: master.subs
   }];
-
-  // a single quality is only offered when its playlist has its own audio (otherwise it would play silent)
-  master.variants
-    .filter(function(v) { return !v.hasAudioGroup && v.h; })
-    .sort(function(a, b) { return b.h - a.h; })
-    .forEach(function(v) {
-      streams.push({
-        name: "Prime Video [" + v.h + "p]",
-        title: label + " | " + v.h + "p",
-        url: v.url,
-        quality: v.h + "p",
-        headers: streamHeaders,
-        subtitles: master.subs
-      });
-    });
-
-  return streams;
 }
 
 if (typeof module !== "undefined" && module.exports) {
