@@ -2,20 +2,44 @@
   "name": "Sahal",
   "version": "1.0.0",
   "scrapers": [
- 
-{
-      "id": "hdhub4u",
-      "name": "HDHub4U",
-      "description": "4k movies and series",
-      "version": "2.0.0",
-      "author": "Nuvio Team",
+    {
+      "id": "netflix",
+      "name": "Netflix",
+      "description": "Netflix streaming provider",
+      "version": "1.0.0",
+      "author": "You",
       "supportedTypes": ["movie", "tv"],
-      "filename": "providers/hdhub4u.js",
+      "filename": "providers/netflix1.js",
+      "hasSettings": true,
       "enabled": true,
       "formats": ["mp4", "m3u8"],
-      "contentLanguage": ["en", "hi", "ta", "te"]
-    },   
-{
+      "contentLanguage": ["en"]
+    },
+    {
+      "id": "primevideo",
+      "name": "Prime Video",
+      "description": "primevideo + cruncyroll",
+      "version": "1.0.0",
+      "author": "You",
+      "supportedTypes": ["movie", "tv"],
+      "filename": "providers/primevideo1.js",
+      "enabled": true,
+      "formats": ["mp4", "m3u8"],
+      "contentLanguage": ["en"]
+    },
+    {
+      "id": "hotstar",
+      "name": "HotStar",
+      "description": "Disney+hotstar",
+      "version": "1.0.0",
+      "author": "You",
+      "supportedTypes": ["movie", "tv"],
+      "filename": "providers/hotstar1.js",
+      "enabled": true,
+      "formats": ["mp4", "m3u8"],
+      "contentLanguage": ["en"]
+    },
+    {
       "id": "castle",
       "name": "Castle",
       "description": "Multi Lang provider",
@@ -26,6 +50,18 @@
       "enabled": true,
       "formats": ["mp4", "m3u8"],
       "contentLanguage": ["en", "hi", "ta", "te"]
+    },
+    {
+      "id": "Dflix",
+      "name": "Movies & Series",
+      "description": "Everything Available",
+      "version": "1.0.0",
+      "author": "You",
+      "supportedTypes": ["movie", "tv"],
+      "filename": "providers/dhakaflix.js",
+      "enabled": true,
+      "formats": ["mp4", "m3u8"],
+      "contentLanguage": ["en"]
     },
     {
       "id": "anikoto",
@@ -41,43 +77,18 @@
       "contentLanguage": ["en", "ja"]
     },
     {
-      "id": "hotstar",
-      "name": "HotStar",
-      "description": "Disney+hotstar",
-      "version": "1.0.0",
-      "author": "You",
+      "id": "hdhub4u",
+      "name": "HDHub4U",
+      "description": "4k movies and series",
+      "version": "2.0.0",
+      "author": "Nuvio Team",
       "supportedTypes": ["movie", "tv"],
-      "filename": "providers/hotstar1.js",
+      "filename": "providers/hdhub4u.js",
       "enabled": true,
       "formats": ["mp4", "m3u8"],
-      "contentLanguage": ["en"]
+      "contentLanguage": ["en", "hi", "ta", "te"]
     },
     {
-      "id": "netflix",
-      "name": "Netflix",
-      "description": "Netflix streaming provider",
-      "version": "1.0.0",
-      "author": "You",
-      "supportedTypes": ["movie", "tv"],
-      "filename": "providers/netflix1.js",
-      "hasSettings": true,
-      "enabled": true,
-      "formats": ["mp4", "m3u8"],
-      "contentLanguage": ["en"]
-    },
- {
-      "id": "primevideo",
-      "name": "Prime Video",
-      "description": "primevideo + cruncyroll",
-      "version": "1.0.0",
-      "author": "You",
-      "supportedTypes": ["movie", "tv"],
-      "filename": "providers/primevideo1.js",
-      "enabled": true,
-      "formats": ["mp4", "m3u8"],
-      "contentLanguage": ["en"]
-    },
-{
       "id": "moviebox",
       "name": "Movie Box",
       "description": "Moviebox for All cinema.",
@@ -89,19 +100,7 @@
       "formats": ["mp4", "m3u8"],
       "contentLanguage": ["en"]
     },
-{
-      "id": "Dflix",
-      "name": "Movies & Series",
-      "description": "Everything Available",
-      "version": "1.0.0",
-      "author": "You",
-      "supportedTypes": ["movie", "tv"],
-      "filename": "providers/dhakaflix.js",
-      "enabled": true,
-      "formats": ["mp4", "m3u8"],
-      "contentLanguage": ["en"]
-    },
-{
+    {
       "id": "mlbd",
       "name": "MovieLinkBD",
       "description": "Movielink for All cinema.",
@@ -113,9 +112,7 @@
       "formats": ["mp4", "m3u8"],
       "contentLanguage": ["en"]
     },
-
-
-{
+    {
       "id": "bnet",
       "name": "Bnet FTP",
       "description": "If doesn't work use 1.1.1.1 VPN",
@@ -127,7 +124,7 @@
       "formats": ["mp4", "m3u8"],
       "contentLanguage": ["en", "hi", "ta", "te"]
     },
-{
+    {
       "id": "gotoon",
       "name": "GoToon",
       "description": "Cartoon Network's old cartoon tv shows",
@@ -140,19 +137,18 @@
       "formats": ["mp4"],
       "contentLanguage": ["en", "ja"]
     },
-{
-      "id": "banglaplex",
-      "name": "Bangla Plex",
-      "description": "Movies,Series,Tv-shows",
+    {
+      "id": "reanime",
+      "name": "ReAnime",
+      "description": "Anime",
       "version": "1.0.0",
       "author": "You",
       "supportedTypes": ["movie", "tv"],
-      "filename": "providers/test.js",
+      "filename": "providers/reanime.js",
       "enabled": true,
       "hasSettings": true,
       "formats": ["mp4"],
       "contentLanguage": ["en", "ja"]
     }
-
   ]
 }
