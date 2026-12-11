@@ -107,7 +107,7 @@
       "version": "2.0.0",
       "author": "Nuvio Team",
       "supportedTypes": ["movie", "tv"],
-      "filename": "providers/discoveryftp.js.js",
+      "filename": "providers/discoveryftp.js",
       "enabled": true,
       "formats": ["mp4", "m3u8"],
       "contentLanguage": ["en", "hi", "ta", "te"]
