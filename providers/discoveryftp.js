@@ -4,7 +4,8 @@
 // page as the FINAL playable file — loadLinks() just wraps it in an ExtractorLink with no further
 // resolving step — so this does the same: one request to find the page, one to read the direct link.
 //
-// [UNVERIFIED] I have no captured HTML from this site, only the Kotlin source. The nth-child-based
+// [PARTLY VERIFIED] The series SEASON page is now read from a real capture (see parseEpisodes). Search results and the
+// movie page are still unverified. The nth-child-based
 // selectors in that source (e.g. "div.col-md-12:nth-child(3) > div:nth-child(1) > a:nth-child(1)")
 // cannot be translated exactly without seeing real markup, so those spots use a close equivalent plus
 // a couple of fallbacks, marked [GUESS] below. If search or the final link comes back wrong, send me
@@ -258,6 +259,24 @@ function qualityOf(str) {
   return /4k/i.test(m[0]) ? "2160p" : m[1] + "p";
 }
 
+var VIDEO_EXT = /\.(mkv|mp4|avi|webm|mov|m3u8)(\?|$)/i;
+
+// the page also offers "intent:http://...mkv#Intent;type=video/mp4;end" (an Android app link): turn it back into the plain URL
+function cleanHref(href) {
+  href = String(href || "").trim();
+  if (/^intent:/i.test(href)) href = href.replace(/^intent:/i, "").replace(/#Intent.*$/i, "");
+  return href;
+}
+// file URLs on this CDN contain spaces and brackets ("Hindi Web Series/Panchayat (2020)/Season 4/...")
+function encodeFileUrl(u) {
+  u = String(u || "").trim();
+  try { return encodeURI(decodeURI(u)); } catch (e) { return u.replace(/ /g, "%20"); }
+}
+function ownText(el) {
+  if (!el) return "";
+  return decodeEntities(el.children.filter(function(c) { return c.text !== undefined && !c.raw; }).map(function(c) { return c.text; }).join(" ")).replace(/\s+/g, " ").trim();
+}
+
 // =========================================================================
 // TMDB
 // =========================================================================
@@ -313,41 +332,38 @@ function searchMovies(query) {
   });
 }
 
-// [GUESS] the Kotlin selector "div.col-md-12:nth-child(3) > div:nth-child(1) > a:nth-child(1)" is the
-// download button; translated by index below, with two fallbacks in case the real markup differs.
-function findMovieDownloadLink(doc) {
-  var cols = selectAll(doc, ".col-md-12");
-  if (cols[2]) {
-    var firstDiv = elementChildren(cols[2])[0];
-    if (firstDiv) {
-      var firstA = elementChildren(firstDiv).filter(function(c) { return c.tag === "a"; })[0];
-      if (firstA && attr(firstA, "href")) return attr(firstA, "href");
-    }
-  }
-  // fallback 1: a link to an actual video file anywhere on the page
-  var all = selectAll(doc, "a[href]");
-  for (var i = 0; i < all.length; i++) {
-    var h = attr(all[i], "href");
-    if (/\.(mkv|mp4|avi|webm|mov|m3u8)(\?|$)/i.test(h)) return h;
-  }
-  // fallback 2: a link that points at a different host (a mirror/CDN), skipping obvious nav/social links
-  var mainHost = (/^(https?:\/\/[^\/]+)/i.exec(MAIN_URL) || [])[1];
-  for (var j = 0; j < all.length; j++) {
-    var h2 = attr(all[j], "href");
-    if (!h2 || h2.charAt(0) === "#") continue;
-    if (/^https?:\/\//i.test(h2) && h2.indexOf(mainHost) !== 0 &&
-        !/facebook|twitter|t\.me|telegram|instagram|whatsapp/i.test(h2)) return h2;
-  }
-  return null;
+// Every real file link on the page: <a href="http(s)://.../Name.1080p.mkv">. Folder links ("Browse In CDN"),
+// IMDb/search links and the "intent:" duplicates are not video files, so they can never be picked.
+function collectVideoLinks(doc, baseUrl) {
+  var out = [], seen = {};
+  selectAll(doc, "a[href]").forEach(function(a) {
+    var raw = cleanHref(attr(a, "href"));
+    if (!raw || !VIDEO_EXT.test(raw)) return;
+    var url = encodeFileUrl(absUrl(baseUrl, raw));
+    if (seen[url]) return;
+    seen[url] = 1;
+    var badge = selectFirst(a, ".badge");
+    out.push({ url: url, file: decodeURIComponent(url.split("?")[0].split("/").pop() || ""), size: text(badge) });
+  });
+  return out;
 }
 
 function loadMovie(url) {
   return getDoc(url, MAIN_URL + "/m").then(function(doc) {
     if (!doc) return null;
-    var title = text(selectFirst(doc, ".movie-detail-content h3"));
-    var link = findMovieDownloadLink(doc);
-    if (!link) { log("  no download link found on the movie page"); return null; }
-    return { title: title, url: absUrl(url, link) };
+    var title = text(selectFirst(doc, ".movie-detail-content h3")) || text(selectFirst(doc, "h3"));
+    var links = collectVideoLinks(doc, url);
+    log("  movie page: " + links.length + " file link(s)");
+    if (!links.length) {
+      // [GUESS] no direct file link: the Kotlin download button (3rd .col-md-12 > first div > first a), but only if it is a real file
+      var cols = selectAll(doc, ".col-md-12");
+      var firstDiv = cols[2] ? elementChildren(cols[2])[0] : null;
+      var firstA = firstDiv ? elementChildren(firstDiv).filter(function(c) { return c.tag === "a"; })[0] : null;
+      var h = firstA ? cleanHref(attr(firstA, "href")) : "";
+      if (h && !/imdb|^#/i.test(h) && !/\/$/.test(h)) links.push({ url: encodeFileUrl(absUrl(url, h)), file: "", size: "" });
+    }
+    if (!links.length) { log("  no download link found on the movie page"); return null; }
+    return { title: title, links: links };
   });
 }
 
@@ -376,75 +392,106 @@ function searchSeries(query) {
   });
 }
 
-// season anchors, oldest-first (the Kotlin code reverses the table's rows, which list newest-first)
-function getSeasonLinks(doc) {
-  var anchors = selectAll(doc, "table.table a");
-  var out = anchors.map(function(a) { return attr(a, "href"); }).filter(Boolean);
-  return out.reverse();
-}
-
-// [GUESS] episode entries: ".card" blocks, or anything with a background-image inline style
-function getEpisodeEntries(doc) {
-  var cards = selectAll(doc, ".card");
-  var bg = selectAll(doc, "[style*=background-image]");
-  var all = cards.concat(bg.filter(function(b) { return cards.indexOf(b) < 0; }));
-  return all;
-}
-
-function parseEpisode(entry, baseUrl) {
-  var name = text(selectFirst(entry, "h5")) || text(selectFirst(entry, "h4")) || "Episode";
-  var a = selectFirst(entry, ".mt-2 h5 a") || selectFirst(entry, "a.btn") || selectFirst(entry, "h5 a") || selectFirst(entry, "a");
-  var href = a ? attr(a, "href") : "";
-  if (!href) return null;
-  return { name: name, url: absUrl(baseUrl, href) };
-}
-
-function loadSeasonEpisode(seasonUrl, episodeNum) {
-  return getDoc(seasonUrl, MAIN_URL + "/s").then(function(doc) {
-    if (!doc) return null;
-    var entries = getEpisodeEntries(doc);
-    var num = 0;
-    for (var i = 0; i < entries.length; i++) {
-      var ep = parseEpisode(entries[i], seasonUrl);
-      if (!ep) continue;
-      num++;
-      if (num === episodeNum) return ep;
-    }
-    log("  season page has " + num + " episode(s) with a link");
-    return null;
+// season links: /s/view/<series id>/<season number>  (the page also has "Browse In CDN" / IMDb links in a table - not these)
+function getSeasonLinks(doc, baseUrl) {
+  var byNum = {};
+  selectAll(doc, "a[href]").forEach(function(a) {
+    var m = /\/s\/view\/(\d+)\/(\d+)\/?$/.exec(attr(a, "href"));
+    if (m) byNum[parseInt(m[2], 10)] = absUrl(baseUrl, attr(a, "href"));
   });
+  return byNum;
+}
+
+// episodes: <h5>S4 | EP 1 <a href="http://cdn2.../Show.S04.E01.1080p.mkv">size</a></h5> <h2><a href="intent:..."><h4>Episode name ...
+function parseEpisodes(doc, baseUrl) {
+  var out = [];
+  selectAll(doc, "h5").forEach(function(h5) {
+    var m = /S\s*(\d+)\s*\|\s*EP\s*(\d+)/i.exec(text(h5)) || /\bEP\s*(\d+)/i.exec(text(h5));
+    if (!m) return;
+    var season = m.length > 2 ? parseInt(m[1], 10) : null;
+    var epNum = parseInt(m.length > 2 ? m[2] : m[1], 10);
+    var a = selectAll(h5, "a[href]").filter(function(x) { return VIDEO_EXT.test(cleanHref(attr(x, "href"))); })[0];
+    var href = a ? cleanHref(attr(a, "href")) : "";
+    if (!href) {   // no link inside the heading: use the stream link of the same block
+      var box = h5.parent;
+      var b2 = box ? selectAll(box, "a[href]").filter(function(x) { return VIDEO_EXT.test(cleanHref(attr(x, "href"))); })[0] : null;
+      href = b2 ? cleanHref(attr(b2, "href")) : "";
+    }
+    if (!href) return;
+    var box2 = h5.parent;
+    var h4 = box2 ? selectFirst(box2, "h4") : null;
+    var url = encodeFileUrl(absUrl(baseUrl, href));
+    out.push({
+      season: season, episode: epNum,
+      name: ownText(h4),
+      size: text(selectFirst(h5, ".badge")),
+      url: url,
+      file: decodeURIComponent(url.split("?")[0].split("/").pop() || "")
+    });
+  });
+  return out;
+}
+
+function episodesFor(doc, baseUrl, season, episode) {
+  var all = parseEpisodes(doc, baseUrl);
+  var hits = all.filter(function(e) { return e.episode === episode && (e.season === null || e.season === season); });
+  log("  " + all.length + " episode(s) on the page, " + hits.length + " match S" + season + "E" + episode);
+  return hits;
 }
 
 function loadSeries(url, season, episode) {
+  var idMatch = /\/s\/view\/(\d+)(?:\/(\d+))?/.exec(url);
+  var seriesId = idMatch ? idMatch[1] : null;
+  var twoDigits = function(n) { return (n < 10 ? "0" : "") + n; };
+
+  var fromSeasonPage = function(seasonUrl, title) {
+    return getDoc(seasonUrl, MAIN_URL + "/s").then(function(doc) {
+      if (!doc) return null;
+      var t = text(selectFirst(doc, ".movie-detail-content-test h3")) || title;
+      var hits = episodesFor(doc, seasonUrl, season, episode);
+      return hits.length ? { title: t, episodes: hits } : null;
+    });
+  };
+
+  // the search result may already be the season page
+  if (idMatch && idMatch[2] && parseInt(idMatch[2], 10) === season) return fromSeasonPage(url, "");
+
   return getDoc(url, MAIN_URL + "/s").then(function(doc) {
     if (!doc) return null;
     var title = text(selectFirst(doc, ".movie-detail-content-test h3")) || text(selectFirst(doc, ".movie-detail-content h3"));
-    var seasonLinks = getSeasonLinks(doc);
-    log("  seasons found: " + seasonLinks.length);
-    var seasonHref = seasonLinks[season - 1];
-    if (!seasonHref) { log("  season " + season + " not found"); return null; }
+    var seasons = getSeasonLinks(doc, url);
+    log("  seasons listed: " + Object.keys(seasons).sort(function(a, b) { return a - b; }).join(",") + " (series id " + seriesId + ")");
 
-    return loadSeasonEpisode(absUrl(url, seasonHref), episode).then(function(ep) {
-      if (!ep) return null;
-      return { title: title, episodeName: ep.name, url: ep.url };
-    });
+    // episodes may already be on this page (it shows one season)
+    var here = episodesFor(doc, url, season, episode);
+    if (here.length) return { title: title, episodes: here };
+
+    var seasonUrl = seasons[season] || (seriesId && !Object.keys(seasons).length ? MAIN_URL + "/s/view/" + seriesId + "/" + twoDigits(season) : null);
+    if (!seasonUrl) { log("  season " + season + " not found"); return null; }
+    return fromSeasonPage(seasonUrl, title);
   });
 }
 
 // =========================================================================
 // Entry point
 // =========================================================================
-function makeStream(url, title) {
+function makeStream(url, title, fileName, size) {
+  var q = qualityOf(fileName || url);
   return {
     name: "Dflix",
-    title: title,
+    title: title + (q !== "Auto" ? " | " + q : "") + (size ? " | " + size : ""),
     url: url,
-    quality: qualityOf(title),
+    quality: q,
     headers: {
       "User-Agent": UA,
       "Referer": MAIN_URL + "/"
     }
   };
+}
+
+function sortByQuality(list) {
+  var rank = function(x) { return parseInt(x.quality, 10) || 0; };
+  return list.sort(function(a, b) { return rank(b) - rank(a); });
 }
 
 function getStreams(tmdbId, mediaType, season, episode) {
@@ -466,7 +513,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
         return loadMovie(pick.url).then(function(res) {
           if (!res) return [];
           var label = res.title || pick.title;
-          return [makeStream(res.url, label)];
+          return sortByQuality(res.links.map(function(l) { return makeStream(l.url, label, l.file, l.size); }));
         });
       });
     }
@@ -477,8 +524,10 @@ function getStreams(tmdbId, mediaType, season, episode) {
       return loadSeries(pick.url, season, episode).then(function(res) {
         if (!res) return [];
         var tag = "S" + (season < 10 ? "0" : "") + season + "E" + (episode < 10 ? "0" : "") + episode;
-        var label = (res.title || pick.title) + " " + tag + (res.episodeName ? " - " + res.episodeName : "");
-        return [makeStream(res.url, label)];
+        return sortByQuality(res.episodes.map(function(e) {
+          var label = (res.title || pick.title) + " " + tag + (e.name ? " - " + e.name : "");
+          return makeStream(e.url, label, e.file, e.size);
+        }));
       });
     });
   }).catch(function(e) {
@@ -492,7 +541,7 @@ module.exports = {
   // used only by test-discoveryftp.js
   _internals: {
     searchMovies: searchMovies, searchSeries: searchSeries, loadMovie: loadMovie, loadSeries: loadSeries,
-    getSeasonLinks: getSeasonLinks, getEpisodeEntries: getEpisodeEntries, parseEpisode: parseEpisode,
-    parseMovieCards: parseMovieCards, parseSeriesResults: parseSeriesResults, pickBest: pickBest
+    getSeasonLinks: getSeasonLinks, parseEpisodes: parseEpisodes, episodesFor: episodesFor, collectVideoLinks: collectVideoLinks,
+    parseMovieCards: parseMovieCards, parseSeriesResults: parseSeriesResults, pickBest: pickBest, parseHtml: parseHtml
   }
 };
