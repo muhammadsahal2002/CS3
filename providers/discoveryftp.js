@@ -403,80 +403,32 @@ function getSeasonLinks(doc, baseUrl) {
 }
 
 // episodes: <h5>S4 | EP 1 <a href="http://cdn2.../Show.S04.E01.1080p.mkv">size</a></h5> <h2><a href="intent:..."><h4>Episode name ...
-// episodes: three heading formats on the site —
-//   "S1 | EP 1"  (Naruto S1)      → season from heading, episode from "EP N"
-//   "S3 |"       (Naruto S2/S3/S4)→ season from heading, episode from <h4>Episode N or filename
-//   "S03E05"     (Breaking Bad)   → fall back to filename
 function parseEpisodes(doc, baseUrl) {
   var out = [];
-  var seen = {};
-
   selectAll(doc, "h5").forEach(function(h5) {
-    var h5text = text(h5);
-
-    var sm = /(?:^|\|)\s*S\s*(\d+)\s*(?:\||$)/i.exec(h5text);
-    var season = sm ? parseInt(sm[1], 10) : null;
-    if (season === null) return;
-
-    var box = h5.parent;
-    var videoAnchors = [];
-    selectAll(h5, "a[href]").forEach(function(a) {
-      if (VIDEO_EXT.test(cleanHref(attr(a, "href")))) videoAnchors.push(a);
-    });
-    if (!videoAnchors.length && box) {
-      selectAll(box, "a[href]").forEach(function(a) {
-        if (VIDEO_EXT.test(cleanHref(attr(a, "href")))) videoAnchors.push(a);
-      });
+    var m = /S\s*(\d+)\s*\|\s*EP\s*(\d+)/i.exec(text(h5)) || /\bEP\s*(\d+)/i.exec(text(h5));
+    if (!m) return;
+    var season = m.length > 2 ? parseInt(m[1], 10) : null;
+    var epNum = parseInt(m.length > 2 ? m[2] : m[1], 10);
+    var a = selectAll(h5, "a[href]").filter(function(x) { return VIDEO_EXT.test(cleanHref(attr(x, "href"))); })[0];
+    var href = a ? cleanHref(attr(a, "href")) : "";
+    if (!href) {   // no link inside the heading: use the stream link of the same block
+      var box = h5.parent;
+      var b2 = box ? selectAll(box, "a[href]").filter(function(x) { return VIDEO_EXT.test(cleanHref(attr(x, "href"))); })[0] : null;
+      href = b2 ? cleanHref(attr(b2, "href")) : "";
     }
-    if (!videoAnchors.length) return;
-
-    var href = cleanHref(attr(videoAnchors[0], "href"));
-    var url  = encodeFileUrl(absUrl(baseUrl, href));
-    var file = decodeURIComponent(url.split("?")[0].split("/").pop() || "");
-
-    var epNum = null;
-    var h4 = box ? selectFirst(box, "h4") : null;
-    if (h4) {
-      var hm = /\b(?:Episode|Ep\.?)\s*(\d+)/i.exec(text(h4));
-      if (hm) epNum = parseInt(hm[1], 10);
-    }
-    if (epNum === null) {
-      var em = /\bEP\s*(\d+)/i.exec(h5text);
-      if (em) epNum = parseInt(em[1], 10);
-    }
-    if (epNum === null) {
-      var fm = /(?:^|[\s._-])S\d+\s*E(\d+)/i.exec(file) ||
-               /(?:^|[\s._-])E(\d+)(?:[\s._-]|\.)/i.exec(file) ||
-               /(?:^|[\s._-])(\d{1,4})\.(?:1080|720|480)/i.exec(file);
-      if (fm) epNum = parseInt(fm[1], 10);
-    }
-    if (epNum === null || isNaN(epNum)) return;
-
-    var epName = "";
-    if (h4) {
-      var parts = [];
-      for (var i = 0; i < h4.children.length; i++) {
-        var c = h4.children[i];
-        if (c.tag) break;
-        if (c.text !== undefined) parts.push(c.text);
-      }
-      epName = decodeEntities(parts.join(" ")).replace(/\s+/g, " ").trim();
-    }
-
-    var key = season + ":" + epNum;
-    if (seen[key]) return;
-    seen[key] = 1;
-
+    if (!href) return;
+    var box2 = h5.parent;
+    var h4 = box2 ? selectFirst(box2, "h4") : null;
+    var url = encodeFileUrl(absUrl(baseUrl, href));
     out.push({
-      season: season,
-      episode: epNum,
-      name: epName,
+      season: season, episode: epNum,
+      name: ownText(h4),
       size: text(selectFirst(h5, ".badge")),
       url: url,
-      file: file
+      file: decodeURIComponent(url.split("?")[0].split("/").pop() || "")
     });
   });
-
   return out;
 }
 
@@ -501,6 +453,7 @@ function loadSeries(url, season, episode) {
     });
   };
 
+  // the search result may already be the season page
   if (idMatch && idMatch[2] && parseInt(idMatch[2], 10) === season) return fromSeasonPage(url, "");
 
   return getDoc(url, MAIN_URL + "/s").then(function(doc) {
@@ -509,23 +462,13 @@ function loadSeries(url, season, episode) {
     var seasons = getSeasonLinks(doc, url);
     log("  seasons listed: " + Object.keys(seasons).sort(function(a, b) { return a - b; }).join(",") + " (series id " + seriesId + ")");
 
-    // Prefer the dedicated season page — it always has exactly the requested season.
-    if (seasons[season]) {
-      log("  using season URL for S" + season + ": " + seasons[season]);
-      return fromSeasonPage(seasons[season], title);
-    }
-
-    // Detail page may show S1 inline.
+    // episodes may already be on this page (it shows one season)
     var here = episodesFor(doc, url, season, episode);
     if (here.length) return { title: title, episodes: here };
 
-    if (seriesId) {
-      var guess = MAIN_URL + "/s/view/" + seriesId + "/" + twoDigits(season);
-      log("  no season link found, trying " + guess);
-      return fromSeasonPage(guess, title);
-    }
-    log("  season " + season + " not found");
-    return null;
+    var seasonUrl = seasons[season] || (seriesId && !Object.keys(seasons).length ? MAIN_URL + "/s/view/" + seriesId + "/" + twoDigits(season) : null);
+    if (!seasonUrl) { log("  season " + season + " not found"); return null; }
+    return fromSeasonPage(seasonUrl, title);
   });
 }
 
