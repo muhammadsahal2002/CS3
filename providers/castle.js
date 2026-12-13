@@ -118,10 +118,12 @@ function safeParse(text) {
 
 // ====================== TMDB ======================
 // [UPDATED] also returns original/alternative titles, and for series the season's own name + year
+// [FIX] also returns tmdbSeasons: the real episode count of every season, so a Castle entry that
+// dumps every TMDB season into one flat list can still be indexed correctly (see absoluteEpisodeNumber).
 function getTMDBDetails(tmdbId, mediaType, seasonNum) {
   return __async(this, null, function* () {
     if (String(tmdbId).startsWith("tt")) {
-      return { title: "Unknown", year: null, tmdbId: tmdbId, titles: [], seasonTitles: [], seasonYear: null };
+      return { title: "Unknown", year: null, tmdbId: tmdbId, titles: [], seasonTitles: [], seasonYear: null, tmdbSeasons: [] };
     }
 
     try {
@@ -143,9 +145,19 @@ function getTMDBDetails(tmdbId, mediaType, seasonNum) {
       const titles = [];
       list.forEach(t => { if (t && titles.indexOf(t) < 0) titles.push(t); });
 
+      // [FIX] the /tv/{id} response already lists every season with its episode_count, at no extra
+      // request. season_number 0 (specials) is skipped, same convention used elsewhere for absolute numbering.
+      let tmdbSeasons = [];
+      if (mediaType === "tv" && Array.isArray(data.seasons)) {
+        tmdbSeasons = data.seasons
+          .filter(s => s && Number(s.season_number) >= 1)
+          .map(s => ({ season: Number(s.season_number), count: Number(s.episode_count) || 0 }));
+      }
+
       const info = {
         title: title || "Unknown", year: year, tmdbId: tmdbId,
-        originalTitle: original || "", titles: titles, seasonTitles: [], seasonYear: null
+        originalTitle: original || "", titles: titles, seasonTitles: [], seasonYear: null,
+        tmdbSeasons: tmdbSeasons
       };
 
       if (mediaType === "tv" && seasonNum) {
@@ -165,9 +177,22 @@ function getTMDBDetails(tmdbId, mediaType, seasonNum) {
       }
       return info;
     } catch (e) {
-      return { title: "Unknown", year: null, tmdbId: tmdbId, titles: [], seasonTitles: [], seasonYear: null };
+      return { title: "Unknown", year: null, tmdbId: tmdbId, titles: [], seasonTitles: [], seasonYear: null, tmdbSeasons: [] };
     }
   });
+}
+
+// [FIX] "S26E5" -> the absolute episode position counting every earlier TMDB season's episodes.
+// Needed because Castle sometimes puts every episode of every season into one flat list ("season 1"
+// in Castle's own data) instead of splitting them the way TMDB does.
+function absoluteEpisodeNumber(tmdbSeasons, season, episode) {
+  season = Number(season) || 1;
+  episode = Number(episode) || 1;
+  let offset = 0;
+  for (const s of (tmdbSeasons || [])) {
+    if (s.season < season) offset += (s.count || 0);
+  }
+  return offset + episode;
 }
 
 // ====================== DECRYPT ======================
@@ -368,7 +393,10 @@ function csTitleSeason(t) {
 }
 
 // [UPDATED] find the right Castle entry. Several search terms, scored by title, then (for series)
-// checked against the entry's real season list. Returns { movieId, details }.
+// checked against the entry's real season list. Returns { movieId, details, flat }.
+// [FIX] "flat" marks a Castle entry that has no (or only one) season of its own — i.e. it dumps every
+// episode of every TMDB season into one combined list — so getStreams knows to look the episode up by
+// its absolute position instead of by TMDB's own per-season episode number.
 function findCastleMatch(securityKey, tmdbInfo, mediaType, seasonNum) {
   return __async(this, null, function* () {
     const isTv = mediaType === "tv";
@@ -429,10 +457,11 @@ function findCastleMatch(securityKey, tmdbInfo, mediaType, seasonNum) {
     if (!isTv) {
       const best = ranked[0];
       if (best.ts < 60) throw new Error("No matching movie for \"" + tmdbInfo.title + "\"");
-      return { movieId: best.id, details: null };
+      return { movieId: best.id, details: null, flat: false };
     }
 
-    // series: accept the first good candidate that really has the requested season
+    // series: accept the first good candidate that really has the requested season, or (new) a
+    // single flat season whose title score is good enough to trust as "everything, combined".
     const cands = ranked.filter(r => r.ts >= 40).slice(0, 4);
     for (const c of cands) {
       let d;
@@ -440,9 +469,13 @@ function findCastleMatch(securityKey, tmdbInfo, mediaType, seasonNum) {
       const data = extractDataBlock(d);
       const seasons = data.seasons || [];
       const has = seasons.some(s => Number(s.number) === wantSeason);
-      const single = seasons.length === 0 && (c.sn === wantSeason || c.seasonHit || (wantSeason === 1 && c.ts >= 70));
-      console.log("[Castle]   check \"" + c.raw + "\" seasons=[" + seasons.map(s => s.number).join(",") + "] -> " + ((has || single) ? "OK" : "no season " + wantSeason));
-      if (has || single) return { movieId: c.id, details: d };
+      // [FIX] was: seasons.length === 0 only. Castle entries commonly report exactly one season
+      // (season "1") that actually holds every episode of every TMDB season, so length <= 1 counts too.
+      const flat = seasons.length <= 1 && (c.ts >= 60 || c.sn === wantSeason || c.seasonHit || (wantSeason === 1 && c.ts >= 70));
+      console.log("[Castle]   check \"" + c.raw + "\" seasons=[" + seasons.map(s => s.number).join(",") + "] -> " +
+        (has ? "OK (season match)" : (flat ? "OK (flat list, absolute index)" : "no season " + wantSeason)));
+      if (has) return { movieId: c.id, details: d, flat: false };
+      if (flat) return { movieId: c.id, details: d, flat: true };
     }
     throw new Error("No Castle entry has season " + wantSeason + " of \"" + tmdbInfo.title + "\"");
   });
@@ -539,6 +572,9 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
 
       let details = match.details || (yield getDetails(securityKey, movieId));
       let currentMovieId = movieId;
+      // [FIX] true when findCastleMatch matched this entry as a flat, all-seasons-combined list
+      // rather than a genuine per-season entry; cleared below if a real per-season entry turns up.
+      let useAbsolute = !!match.flat;
 
       if (mediaType === "tv" && seasonNum) {
         const data = extractDataBlock(details);
@@ -547,6 +583,7 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
         if (season && season.movieId && String(season.movieId) !== String(movieId)) {
           details = yield getDetails(securityKey, season.movieId.toString());
           currentMovieId = season.movieId.toString();
+          useAbsolute = false; // a genuine per-season entry exists, so normal per-season numbering applies
         }
       }
 
@@ -556,9 +593,16 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
       let episodeId = null;
 
       if (mediaType === "tv" && episodeNum) {
-        let ep = episodes.find(e => Number(e.number) === Number(episodeNum));
-        if (!ep && episodes.length >= episodeNum) {
-          ep = episodes[episodeNum - 1];
+        // [FIX] on a flat list, "episode 5 of season 26" is really the Nth episode overall, not the
+        // 5th episode in Castle's data — absoluteEpisodeNumber() converts using TMDB's own season sizes.
+        let targetNum = episodeNum;
+        if (useAbsolute) {
+          targetNum = absoluteEpisodeNumber(tmdbInfo.tmdbSeasons, seasonNum, episodeNum);
+          console.log("[Castle] flat list: S" + seasonNum + "E" + episodeNum + " -> absolute episode " + targetNum);
+        }
+        let ep = episodes.find(e => Number(e.number) === Number(targetNum));
+        if (!ep && episodes.length >= targetNum) {
+          ep = episodes[targetNum - 1];
         }
         if (ep && ep.id) episodeId = ep.id.toString();
       } else if (episodes.length > 0) {
