@@ -161,6 +161,19 @@
       "hasSettings": true,
       "formats": ["mp4"],
       "contentLanguage": ["en", "ja"]
+    },
+{
+      "id": "netout",
+      "name": "Netout",
+      "description": "Anime",
+      "version": "1.0.0",
+      "author": "You",
+      "supportedTypes": ["movie", "tv"],
+      "filename": "providers/netout.js",
+      "enabled": true,
+      "hasSettings": true,
+      "formats": ["mp4"],
+      "contentLanguage": ["en", "ja"]
     }
   ]
 }
