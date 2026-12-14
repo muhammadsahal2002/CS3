@@ -195,13 +195,10 @@ var vidrift = (function() {
     return { blocked: false, status: r.status, html: body };
   }
 
-  // movie: /embed/movie/<tmdb>   series: path not captured yet, so the likely forms are tried together
+  // movie: /embed/movie/<tmdb>   series: /embed/tv/<tmdb>/<season>/<episode>   (both confirmed from real captures)
   function playerUrls(tmdbId, mediaType, season, episode) {
     if (mediaType === "movie") return [EMBED + "/embed/movie/" + tmdbId + "?exit=1"];
-    return [
-      EMBED + "/embed/tv/" + tmdbId + "/" + season + "/" + episode + "?exit=1",
-      EMBED + "/embed/tv/" + tmdbId + "?season=" + season + "&episode=" + episode + "&exit=1"
-    ];
+    return [EMBED + "/embed/tv/" + tmdbId + "/" + season + "/" + episode + "?exit=1"];
   }
 
   async function loadMeta(tmdbId, mediaType, season, episode) {
